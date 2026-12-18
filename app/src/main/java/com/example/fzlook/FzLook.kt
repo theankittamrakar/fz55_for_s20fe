@@ -21,20 +21,20 @@ import kotlin.random.Random
  */
 object FzLook {
     // Tone
-    const val SATURATION = 0.92f
-    const val CONTRAST_SCALE = 0.94f   // below 1 flattens contrast
-    const val BLACK_LIFT = 18f         // 0..255 offset: lifts blacks, slightly clips whites
+    const val SATURATION = 0.88f
+    const val CONTRAST_SCALE = 0.90f   // below 1 flattens contrast
+    const val BLACK_LIFT = 24f         // 0..255 offset: lifts blacks, slightly clips whites
 
     // Softness: image is downscaled then upscaled. 1.0 = no softening.
-    const val SOFT_BASE = 0.85f
-    const val SOFT_EXTRA_AT_ISO_1600 = 0.10f
+    const val SOFT_BASE = 0.70f
+    const val SOFT_EXTRA_AT_ISO_1600 = 0.12f
 
     // Grain amplitude (+/- levels), scaled by ISO
-    const val GRAIN_BASE = 2
-    const val GRAIN_MAX = 16
+    const val GRAIN_BASE = 4
+    const val GRAIN_MAX = 22
 
     // Vignette alpha (0..255) at the corners
-    const val VIGNETTE_ALPHA = 50
+    const val VIGNETTE_ALPHA = 80
 
     fun apply(src: Bitmap, iso: Int): Bitmap {
         val w = src.width

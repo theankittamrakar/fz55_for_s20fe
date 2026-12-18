@@ -1,6 +1,7 @@
 package com.example.fzlook
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -10,7 +11,12 @@ import android.hardware.camera2.CaptureRequest
 import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Log
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.View
 import android.widget.Button
+import android.widget.SeekBar
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
@@ -18,7 +24,9 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.AspectRatio
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
@@ -32,12 +40,19 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var previewView: PreviewView
+    private lateinit var focusRing: View
+    private lateinit var exposureBar: SeekBar
     private lateinit var flashBtn: Button
     private lateinit var lookBtn: Button
+    private lateinit var scaleDetector: ScaleGestureDetector
+    private lateinit var tapDetector: GestureDetector
+
+    private var camera: Camera? = null
     private var imageCapture: ImageCapture? = null
     private var flashOn = false
     private var lookOn = true
@@ -53,12 +68,15 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+    @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
         previewView = findViewById(R.id.preview)
         previewView.scaleType = PreviewView.ScaleType.FIT_CENTER
+        focusRing = findViewById(R.id.focusRing)
+        exposureBar = findViewById(R.id.exposureBar)
         flashBtn = findViewById(R.id.btnFlash)
         lookBtn = findViewById(R.id.btnLook)
         val shutter: Button = findViewById(R.id.btnShutter)
@@ -75,6 +93,36 @@ class MainActivity : AppCompatActivity() {
         }
         shutter.setOnClickListener { takePhoto() }
 
+        // Pinch to zoom
+        scaleDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val cam = camera ?: return true
+                    val zoom = cam.cameraInfo.zoomState.value ?: return true
+                    val newRatio = (zoom.zoomRatio * detector.scaleFactor)
+                        .coerceIn(zoom.minZoomRatio, zoom.maxZoomRatio)
+                    cam.cameraControl.setZoomRatio(newRatio)
+                    return true
+                }
+            }
+        )
+        // Tap to focus
+        tapDetector = GestureDetector(
+            this,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onSingleTapUp(e: MotionEvent): Boolean {
+                    focusAt(e.x, e.y)
+                    return true
+                }
+            }
+        )
+        previewView.setOnTouchListener { _, event ->
+            scaleDetector.onTouchEvent(event)
+            if (!scaleDetector.isInProgress) tapDetector.onTouchEvent(event)
+            true
+        }
+
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
             == PackageManager.PERMISSION_GRANTED
         ) {
@@ -90,9 +138,15 @@ class MainActivity : AppCompatActivity() {
         future.addListener({
             val provider = future.get()
 
-            val preview = Preview.Builder()
+            val previewBuilder = Preview.Builder()
                 .setTargetAspectRatio(AspectRatio.RATIO_4_3)
-                .build()
+            // Explicit continuous autofocus for the viewfinder
+            Camera2Interop.Extender(previewBuilder)
+                .setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AF_MODE,
+                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                )
+            val preview = previewBuilder.build()
             preview.setSurfaceProvider(previewView.surfaceProvider)
 
             val captureBuilder = ImageCapture.Builder()
@@ -100,8 +154,7 @@ class MainActivity : AppCompatActivity() {
                 .setTargetAspectRatio(AspectRatio.RATIO_4_3)
                 .setFlashMode(if (flashOn) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF)
 
-            // Camera2 request options (the same controls GCam-style apps use).
-            // The Samsung camera HAL may ignore some of these for JPEG output.
+            // Camera2 request options. The Samsung camera HAL may ignore some for JPEG output.
             Camera2Interop.Extender(captureBuilder)
                 .setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
                 .setCaptureRequestOption(
@@ -113,14 +166,78 @@ class MainActivity : AppCompatActivity() {
 
             try {
                 provider.unbindAll()
-                provider.bindToLifecycle(
+                val cam = provider.bindToLifecycle(
                     this, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture
                 )
+                camera = cam
+                setupExposure(cam)
             } catch (e: Exception) {
                 Log.e(TAG, "Camera bind failed", e)
                 Toast.makeText(this, "Camera failed to start", Toast.LENGTH_LONG).show()
             }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun setupExposure(cam: Camera) {
+        val range = cam.cameraInfo.exposureState.exposureCompensationRange
+        if (range.lower == 0 && range.upper == 0) {
+            exposureBar.visibility = View.GONE
+            return
+        }
+        exposureBar.visibility = View.VISIBLE
+        exposureBar.max = range.upper - range.lower
+        exposureBar.progress = -range.lower
+        exposureBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser) {
+                    cam.cameraControl.setExposureCompensationIndex(progress + range.lower)
+                }
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+    }
+
+    private fun focusAt(x: Float, y: Float) {
+        val cam = camera ?: return
+        val point = previewView.meteringPointFactory.createPoint(x, y)
+        val action = FocusMeteringAction.Builder(
+            point,
+            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+        ).setAutoCancelDuration(4, TimeUnit.SECONDS).build()
+
+        showFocusRing(x, y)
+        val future = cam.cameraControl.startFocusAndMetering(action)
+        future.addListener({
+            val ok = try {
+                future.get().isFocusSuccessful
+            } catch (e: Exception) {
+                false
+            }
+            hideFocusRing(ok)
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun showFocusRing(x: Float, y: Float) {
+        focusRing.animate().cancel()
+        focusRing.setBackgroundResource(R.drawable.focus_ring)
+        focusRing.x = x - focusRing.width / 2f
+        focusRing.y = y - focusRing.height / 2f
+        focusRing.alpha = 1f
+        focusRing.visibility = View.VISIBLE
+    }
+
+    private fun hideFocusRing(success: Boolean) {
+        focusRing.setBackgroundResource(
+            if (success) R.drawable.focus_ring_ok else R.drawable.focus_ring
+        )
+        focusRing.animate()
+            .alpha(0f)
+            .setStartDelay(700)
+            .setDuration(300)
+            .withEndAction { focusRing.visibility = View.INVISIBLE }
+            .start()
     }
 
     private fun takePhoto() {
@@ -174,7 +291,7 @@ class MainActivity : AppCompatActivity() {
                 bmp
             }
 
-            save(result)
+            save(result, look)
             result.recycle()
             runOnUiThread { Toast.makeText(this, "Saved to Pictures/FZLook", Toast.LENGTH_SHORT).show() }
         } catch (e: Throwable) {
@@ -183,8 +300,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun save(bmp: Bitmap) {
-        val name = "FZLOOK_" +
+    private fun save(bmp: Bitmap, look: Boolean) {
+        val prefix = if (look) "FZLOOK_" else "ORIG_"
+        val name = prefix +
             SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jpg"
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, name)
