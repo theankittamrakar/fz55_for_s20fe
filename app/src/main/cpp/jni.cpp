@@ -1,0 +1,50 @@
+#include <jni.h>
+
+#include <exception>
+
+#include "fzengine.h"
+
+// params: black, white, wb[3], matrix[9], noiseS, noiseO, iso, exposure, ev, zoom, seed
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_fzlook_Engine_render(JNIEnv* env, jobject, jobject rawBuffer, jint width, jint height,
+                                      jintArray cfa, jfloatArray params, jbyteArray out) {
+    auto fail = [&](const char* why) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), why);
+    };
+    fz::Raw raw;
+    fz::Look look;
+    raw.data = static_cast<const uint16_t*>(env->GetDirectBufferAddress(rawBuffer));
+    raw.width = width;
+    raw.height = height;
+    if (!raw.data || width < 16 || height < 16 ||
+        env->GetDirectBufferCapacity(rawBuffer) < jlong(width) * height * 2) return fail("bad RAW buffer");
+    if (env->GetArrayLength(cfa) != 4 || env->GetArrayLength(params) != 21) return fail("bad parameters");
+    if (env->GetArrayLength(out) != look.outWidth * look.outHeight * 2) return fail("bad output size");
+
+    env->GetIntArrayRegion(cfa, 0, 4, raw.cfa);
+    for (int c : raw.cfa) if (c < 0 || c > 2) return fail("bad colour filter");
+    float p[21];
+    env->GetFloatArrayRegion(params, 0, 21, p);
+    raw.black = p[0];
+    raw.white = p[1];
+    for (int i = 0; i < 3; i++) raw.wb[i] = p[2 + i];
+    for (int i = 0; i < 9; i++) raw.camToSrgb[i] = p[5 + i];
+    raw.noiseS = p[14];
+    raw.noiseO = p[15];
+    look.iso = p[16];
+    look.exposure = p[17];
+    look.ev = p[18];
+    look.zoom = p[19];
+    look.seed = static_cast<uint32_t>(p[20]);
+
+    jbyte* dst = env->GetByteArrayElements(out, nullptr);
+    if (!dst) return;  // OutOfMemoryError is already pending
+    const char* error = nullptr;
+    try {
+        fz::render(raw, look, reinterpret_cast<uint8_t*>(dst));
+    } catch (const std::exception&) {
+        error = "not enough memory to process the photo";
+    }
+    env->ReleaseByteArrayElements(out, dst, error ? JNI_ABORT : 0);
+    if (error) fail(error);
+}

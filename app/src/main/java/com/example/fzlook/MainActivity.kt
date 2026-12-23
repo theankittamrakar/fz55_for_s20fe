@@ -2,327 +2,460 @@ package com.example.fzlook
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.content.ContentValues
+import android.content.ContentUris
+import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Matrix
-import android.hardware.camera2.CaptureRequest
+import android.graphics.Color
+import android.graphics.RenderEffect
+import android.graphics.RuntimeShader
+import android.graphics.SurfaceTexture
+import android.media.MediaActionSound
+import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
-import android.util.Log
+import android.util.Size
 import android.view.GestureDetector
+import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.OrientationEventListener
 import android.view.ScaleGestureDetector
+import android.view.TextureView
 import android.view.View
+import android.view.WindowManager
 import android.widget.Button
+import android.widget.ImageButton
 import android.widget.SeekBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
-import androidx.camera.camera2.interop.Camera2Interop
-import androidx.camera.camera2.interop.ExperimentalCamera2Interop
-import androidx.camera.core.AspectRatio
-import androidx.camera.core.Camera
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.FocusMeteringAction
-import androidx.camera.core.ImageCapture
-import androidx.camera.core.ImageCaptureException
-import androidx.camera.core.ImageProxy
-import androidx.camera.core.Preview
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
-import androidx.core.content.ContextCompat
-import androidx.exifinterface.media.ExifInterface
-import java.io.ByteArrayInputStream
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.io.File
 import java.util.Locale
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Listener {
 
-    private lateinit var previewView: PreviewView
+    private lateinit var preview: TextureView
     private lateinit var focusRing: View
-    private lateinit var exposureBar: SeekBar
-    private lateinit var flashBtn: Button
-    private lateinit var lookBtn: Button
-    private lateinit var scaleDetector: ScaleGestureDetector
-    private lateinit var tapDetector: GestureDetector
+    private lateinit var countdown: TextView
+    private lateinit var info: TextView
+    private lateinit var queueText: TextView
+    private lateinit var lastPhoto: ImageButton
+    private lateinit var slider1: SeekBar
+    private lateinit var slider2: SeekBar
+    private lateinit var label1: TextView
+    private lateinit var label2: TextView
+    private lateinit var manualRow: View
+    private lateinit var zoomButtons: Map<Float, Button>
 
-    private var camera: Camera? = null
-    private var imageCapture: ImageCapture? = null
-    private var flashOn = false
-    private var lookOn = true
-    private val worker = Executors.newSingleThreadExecutor()
+    private var camera: CameraController? = null
+    private lateinit var queue: PhotoQueue
+    private var settings = CameraSettings()
+    private var timerSeconds = 0
+    private var secondsLeft = 0
+    private var rotation = 0
+    private var lastUri: Uri? = null
+    private var resumed = false
+    private var savedMessage = ""
+    private val handler = Handler(Looper.getMainLooper())
+    private val sound = MediaActionSound()
+    private val saved by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
 
-    private val permissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (granted) {
-                startCamera()
-            } else {
-                Toast.makeText(this, "Camera permission is required", Toast.LENGTH_LONG).show()
-                finish()
-            }
-        }
+    private lateinit var orientation: OrientationEventListener
 
-    @SuppressLint("ClickableViewAccessibility")
+    private val askCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) openCamera() else toast("FZ Look needs the camera. Allow it in the phone's settings.")
+    }
+
+    @SuppressLint("ClickableViewAccessibility") // the shutter and zoom buttons cover the same actions
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
-
-        previewView = findViewById(R.id.preview)
-        previewView.scaleType = PreviewView.ScaleType.FIT_CENTER
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        preview = findViewById(R.id.preview)
         focusRing = findViewById(R.id.focusRing)
-        exposureBar = findViewById(R.id.exposureBar)
-        flashBtn = findViewById(R.id.btnFlash)
-        lookBtn = findViewById(R.id.btnLook)
-        val shutter: Button = findViewById(R.id.btnShutter)
+        countdown = findViewById(R.id.countdown)
+        info = findViewById(R.id.info)
+        queueText = findViewById(R.id.queue)
+        lastPhoto = findViewById(R.id.lastPhoto)
+        slider1 = findViewById(R.id.slider1)
+        slider2 = findViewById(R.id.slider2)
+        label1 = findViewById(R.id.label1)
+        label2 = findViewById(R.id.label2)
+        manualRow = findViewById(R.id.manualRow)
+        sound.load(MediaActionSound.SHUTTER_CLICK)
+        queue = PhotoQueue.get(this)
 
-        flashBtn.setOnClickListener {
-            flashOn = !flashOn
-            imageCapture?.flashMode =
-                if (flashOn) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF
-            flashBtn.text = if (flashOn) "Flash: on" else "Flash: off"
-        }
-        lookBtn.setOnClickListener {
-            lookOn = !lookOn
-            lookBtn.text = if (lookOn) "Look: on" else "Look: off"
-        }
-        shutter.setOnClickListener { takePhoto() }
+        settings = settings.copy(
+            flash = Flash.entries.getOrElse(saved.getInt("flash", 0)) { Flash.OFF },
+            keepDng = saved.getBoolean("dng", true)
+        )
+        timerSeconds = saved.getInt("timer", 0)
 
-        // Pinch to zoom
-        scaleDetector = ScaleGestureDetector(
-            this,
-            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-                override fun onScale(detector: ScaleGestureDetector): Boolean {
-                    val cam = camera ?: return true
-                    val zoom = cam.cameraInfo.zoomState.value ?: return true
-                    val newRatio = (zoom.zoomRatio * detector.scaleFactor)
-                        .coerceIn(zoom.minZoomRatio, zoom.maxZoomRatio)
-                    cam.cameraControl.setZoomRatio(newRatio)
-                    return true
-                }
+        preview.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(t: SurfaceTexture, w: Int, h: Int) {
+                showLook(w, h)
+                openCamera()
             }
-        )
-        // Tap to focus
-        tapDetector = GestureDetector(
-            this,
-            object : GestureDetector.SimpleOnGestureListener() {
-                override fun onSingleTapUp(e: MotionEvent): Boolean {
-                    focusAt(e.x, e.y)
-                    return true
-                }
+
+            override fun onSurfaceTextureSizeChanged(t: SurfaceTexture, w: Int, h: Int) = showLook(w, h)
+            override fun onSurfaceTextureUpdated(t: SurfaceTexture) {}
+            override fun onSurfaceTextureDestroyed(t: SurfaceTexture): Boolean {
+                camera?.close()
+                return true
             }
+        }
+        orientation = object : OrientationEventListener(this) {
+            override fun onOrientationChanged(degrees: Int) {
+                if (degrees != ORIENTATION_UNKNOWN) rotation = (degrees + 45) / 90 * 90 % 360
+            }
+        }
+
+        findViewById<View>(R.id.shutter).setOnClickListener { shutter() }
+        lastPhoto.setOnClickListener { openLastPhoto() }
+        setUpOptions()
+        setUpSliders()
+        setUpGestures()
+        findLastPhoto()
+    }
+
+    private fun setUpOptions() {
+        val flash: Button = findViewById(R.id.flash)
+        val timer: Button = findViewById(R.id.timer)
+        val dng: Button = findViewById(R.id.dng)
+        val mode: Button = findViewById(R.id.mode)
+        fun showLabels() {
+            flash.text = when (settings.flash) {
+                Flash.OFF -> "Flash off"
+                Flash.AUTO -> "Flash auto"
+                Flash.ON -> "Flash on"
+            }
+            timer.text = if (timerSeconds == 0) "Timer off" else "Timer ${timerSeconds}s"
+            dng.text = if (settings.keepDng) "RAW kept" else "RAW off"
+            mode.text = if (settings.manual == null) "Auto" else "Manual"
+        }
+        flash.setOnClickListener {
+            // Metering for auto flash needs auto exposure, so manual only has off and on.
+            val next = Flash.entries[(settings.flash.ordinal + 1) % 3]
+            change(settings.copy(flash = if (settings.manual != null && next == Flash.AUTO) Flash.ON else next))
+            showLabels()
+        }
+        timer.setOnClickListener {
+            timerSeconds = when (timerSeconds) { 0 -> 2; 2 -> 10; else -> 0 }
+            saved.edit().putInt("timer", timerSeconds).apply()
+            showLabels()
+        }
+        dng.setOnClickListener {
+            change(settings.copy(keepDng = !settings.keepDng))
+            showLabels()
+        }
+        mode.setOnClickListener {
+            val manual = settings.manual == null
+            change(settings.copy(
+                manual = if (manual) Manual(ISO_STEPS[0], SHUTTER_STEPS[DEFAULT_SHUTTER].second) else null,
+                flash = if (manual && settings.flash == Flash.AUTO) Flash.OFF else settings.flash,
+                ev = 0f
+            ))
+            setUpSliders()
+            showLabels()
+        }
+        zoomButtons = mapOf(
+            1f to findViewById(R.id.zoom28), 50f / 28 to findViewById(R.id.zoom50), 5f to findViewById(R.id.zoom140)
         )
-        previewView.setOnTouchListener { _, event ->
-            scaleDetector.onTouchEvent(event)
-            if (!scaleDetector.isInProgress) tapDetector.onTouchEvent(event)
+        zoomButtons.forEach { (zoom, button) -> button.setOnClickListener { zoomTo(zoom) } }
+        zoomTo(1f)
+        showLabels()
+    }
+
+    /** Auto shows one slider (brightness); manual shows ISO and shutter speed. */
+    private fun setUpSliders() {
+        slider1.setOnSeekBarChangeListener(null)
+        slider2.setOnSeekBarChangeListener(null)
+        val manual = settings.manual
+        manualRow.visibility = if (manual == null) View.GONE else View.VISIBLE
+        if (manual == null) {
+            slider1.contentDescription = "Brightness"
+            slider1.max = 18
+            slider1.progress = 9 + (settings.ev * 3).roundToInt()
+            label1.text = evLabel(settings.ev)
+            onMove(slider1) {
+                val ev = (it - 9) / 3f
+                label1.text = evLabel(ev)
+                change(settings.copy(ev = ev))
+            }
+        } else {
+            slider1.contentDescription = "ISO"
+            slider1.max = ISO_STEPS.lastIndex
+            slider1.progress = ISO_STEPS.indexOf(manual.iso)
+            label1.text = "ISO ${manual.iso}"
+            onMove(slider1) {
+                label1.text = "ISO ${ISO_STEPS[it]}"
+                change(settings.copy(manual = settings.manual?.copy(iso = ISO_STEPS[it])))
+            }
+            slider2.max = SHUTTER_STEPS.lastIndex
+            slider2.progress = SHUTTER_STEPS.indexOfFirst { it.second == manual.exposureNs }
+            label2.text = SHUTTER_STEPS[slider2.progress].first
+            onMove(slider2) {
+                label2.text = SHUTTER_STEPS[it].first
+                change(settings.copy(manual = settings.manual?.copy(exposureNs = SHUTTER_STEPS[it].second)))
+            }
+        }
+    }
+
+    private fun evLabel(ev: Float) = if (ev == 0f) "EV 0" else String.format(Locale.US, "EV %+.1f", ev)
+
+    private fun onMove(bar: SeekBar, action: (Int) -> Unit) =
+        bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar, progress: Int, fromUser: Boolean) {
+                if (fromUser) action(progress)
+            }
+
+            override fun onStartTrackingTouch(s: SeekBar) {}
+            override fun onStopTrackingTouch(s: SeekBar) {}
+        })
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setUpGestures() {
+        val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(d: ScaleGestureDetector): Boolean {
+                zoomTo(settings.zoom * d.scaleFactor)
+                return true
+            }
+        })
+        val tap = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent) = true
+            override fun onSingleTapUp(e: MotionEvent): Boolean {
+                camera?.focusAt(e.x / preview.width, e.y / preview.height)
+                focusRing.animate().cancel()
+                focusRing.setBackgroundResource(R.drawable.focus_ring)
+                focusRing.x = preview.x + e.x - focusRing.width / 2f
+                focusRing.y = preview.y + e.y - focusRing.height / 2f
+                focusRing.alpha = 1f
+                focusRing.visibility = View.VISIBLE
+                return true
+            }
+        })
+        preview.setOnTouchListener { _, event ->
+            pinch.onTouchEvent(event)
+            if (!pinch.isInProgress) tap.onTouchEvent(event)
             true
         }
+    }
 
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
-            == PackageManager.PERMISSION_GRANTED
-        ) {
-            startCamera()
+    private fun zoomTo(value: Float) {
+        change(settings.copy(zoom = value.coerceIn(1f, 5f)))
+        zoomButtons.forEach { (zoom, button) ->
+            val on = kotlin.math.abs(zoom - settings.zoom) < .02f
+            button.setTextColor(if (on) Color.rgb(255, 200, 60) else Color.WHITE)
+        }
+    }
+
+    private fun change(new: CameraSettings) {
+        settings = new
+        saved.edit().putInt("flash", new.flash.ordinal).putBoolean("dng", new.keepDng).apply()
+        camera?.update(new)
+    }
+
+    /** Approximates the look live. Smearing and noise only exist in the saved photo. */
+    private fun showLook(width: Int, height: Int) {
+        val shader = RuntimeShader(PREVIEW_LOOK)
+        shader.setFloatUniform("size", width.toFloat(), height.toFloat())
+        preview.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "content"))
+    }
+
+    // ---- Lifecycle ----
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        orientation.enable()
+        queue.listener = this
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            openCamera()
+        } else if (!saved.getBoolean("asked", false)) {
+            saved.edit().putBoolean("asked", true).apply()
+            askCamera.launch(Manifest.permission.CAMERA)
         } else {
-            permissionLauncher.launch(Manifest.permission.CAMERA)
+            info.text = "Camera access is off. Tap here to allow it."
+            info.setOnClickListener { askCamera.launch(Manifest.permission.CAMERA) }
         }
     }
 
-    @OptIn(ExperimentalCamera2Interop::class)
-    private fun startCamera() {
-        val future = ProcessCameraProvider.getInstance(this)
-        future.addListener({
-            val provider = future.get()
-
-            val previewBuilder = Preview.Builder()
-                .setTargetAspectRatio(AspectRatio.RATIO_4_3)
-            // Explicit continuous autofocus for the viewfinder
-            Camera2Interop.Extender(previewBuilder)
-                .setCaptureRequestOption(
-                    CaptureRequest.CONTROL_AF_MODE,
-                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                )
-            val preview = previewBuilder.build()
-            preview.setSurfaceProvider(previewView.surfaceProvider)
-
-            val captureBuilder = ImageCapture.Builder()
-                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-                .setTargetAspectRatio(AspectRatio.RATIO_4_3)
-                .setFlashMode(if (flashOn) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF)
-
-            // Camera2 request options. The Samsung camera HAL may ignore some for JPEG output.
-            Camera2Interop.Extender(captureBuilder)
-                .setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
-                .setCaptureRequestOption(
-                    CaptureRequest.NOISE_REDUCTION_MODE,
-                    CaptureRequest.NOISE_REDUCTION_MODE_FAST
-                )
-
-            imageCapture = captureBuilder.build()
-
-            try {
-                provider.unbindAll()
-                val cam = provider.bindToLifecycle(
-                    this, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture
-                )
-                camera = cam
-                setupExposure(cam)
-            } catch (e: Exception) {
-                Log.e(TAG, "Camera bind failed", e)
-                Toast.makeText(this, "Camera failed to start", Toast.LENGTH_LONG).show()
-            }
-        }, ContextCompat.getMainExecutor(this))
-    }
-
-    private fun setupExposure(cam: Camera) {
-        val range = cam.cameraInfo.exposureState.exposureCompensationRange
-        if (range.lower == 0 && range.upper == 0) {
-            exposureBar.visibility = View.GONE
-            return
-        }
-        exposureBar.visibility = View.VISIBLE
-        exposureBar.max = range.upper - range.lower
-        exposureBar.progress = -range.lower
-        exposureBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                if (fromUser) {
-                    cam.cameraControl.setExposureCompensationIndex(progress + range.lower)
-                }
-            }
-
-            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-        })
-    }
-
-    private fun focusAt(x: Float, y: Float) {
-        val cam = camera ?: return
-        val point = previewView.meteringPointFactory.createPoint(x, y)
-        val action = FocusMeteringAction.Builder(
-            point,
-            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
-        ).setAutoCancelDuration(4, TimeUnit.SECONDS).build()
-
-        showFocusRing(x, y)
-        val future = cam.cameraControl.startFocusAndMetering(action)
-        future.addListener({
-            val ok = try {
-                future.get().isFocusSuccessful
-            } catch (e: Exception) {
-                false
-            }
-            hideFocusRing(ok)
-        }, ContextCompat.getMainExecutor(this))
-    }
-
-    private fun showFocusRing(x: Float, y: Float) {
-        focusRing.animate().cancel()
-        focusRing.setBackgroundResource(R.drawable.focus_ring)
-        focusRing.x = x - focusRing.width / 2f
-        focusRing.y = y - focusRing.height / 2f
-        focusRing.alpha = 1f
-        focusRing.visibility = View.VISIBLE
-    }
-
-    private fun hideFocusRing(success: Boolean) {
-        focusRing.setBackgroundResource(
-            if (success) R.drawable.focus_ring_ok else R.drawable.focus_ring
-        )
-        focusRing.animate()
-            .alpha(0f)
-            .setStartDelay(700)
-            .setDuration(300)
-            .withEndAction { focusRing.visibility = View.INVISIBLE }
-            .start()
-    }
-
-    private fun takePhoto() {
-        val ic = imageCapture ?: return
-        ic.takePicture(
-            ContextCompat.getMainExecutor(this),
-            object : ImageCapture.OnImageCapturedCallback() {
-                override fun onCaptureSuccess(image: ImageProxy) {
-                    val rotation = image.imageInfo.rotationDegrees
-                    val buffer = image.planes[0].buffer
-                    val bytes = ByteArray(buffer.remaining())
-                    buffer.get(bytes)
-                    image.close()
-                    val look = lookOn
-                    worker.execute { processAndSave(bytes, rotation, look) }
-                }
-
-                override fun onError(exception: ImageCaptureException) {
-                    Log.e(TAG, "Capture failed", exception)
-                    Toast.makeText(this@MainActivity, "Capture failed", Toast.LENGTH_SHORT).show()
-                }
-            }
-        )
-    }
-
-    private fun processAndSave(bytes: ByteArray, rotation: Int, look: Boolean) {
-        try {
-            val iso = try {
-                ExifInterface(ByteArrayInputStream(bytes))
-                    .getAttributeInt(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, 100)
-            } catch (e: Exception) {
-                100
-            }
-
-            var bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                ?: throw IllegalStateException("Could not decode image")
-
-            if (rotation != 0) {
-                val m = Matrix()
-                m.postRotate(rotation.toFloat())
-                val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-                if (rotated !== bmp) bmp.recycle()
-                bmp = rotated
-            }
-
-            val result = if (look) {
-                val processed = FzLook.apply(bmp, iso)
-                bmp.recycle()
-                processed
-            } else {
-                bmp
-            }
-
-            save(result, look)
-            result.recycle()
-            runOnUiThread { Toast.makeText(this, "Saved to Pictures/FZLook", Toast.LENGTH_SHORT).show() }
-        } catch (e: Throwable) {
-            Log.e(TAG, "Processing failed", e)
-            runOnUiThread { Toast.makeText(this, "Save failed: ${e.message}", Toast.LENGTH_LONG).show() }
-        }
-    }
-
-    private fun save(bmp: Bitmap, look: Boolean) {
-        val prefix = if (look) "FZLOOK_" else "ORIG_"
-        val name = prefix +
-            SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jpg"
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, name)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/FZLook")
-        }
-        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            ?: throw IllegalStateException("Could not create file")
-        contentResolver.openOutputStream(uri)!!.use {
-            bmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, it)
-        }
+    override fun onPause() {
+        resumed = false
+        cancelTimer()
+        orientation.disable()
+        camera?.close()
+        super.onPause()
     }
 
     override fun onDestroy() {
+        // During a recreate the new screen has already taken over the queue.
+        if (queue.listener === this) queue.listener = null
+        camera?.release()
+        sound.release()
         super.onDestroy()
-        worker.shutdown()
+    }
+
+    private fun openCamera() {
+        val texture = preview.surfaceTexture ?: return
+        if (!resumed || checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
+        info.setOnClickListener(null)
+        info.isClickable = false
+        try {
+            val c = camera ?: CameraController(this.applicationContext, this).also { camera = it }
+            c.update(settings)
+            c.open(texture)
+        } catch (e: Exception) {
+            toast("Could not use the camera: ${e.message}")
+        }
+    }
+
+    // ---- Taking photos ----
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode != KeyEvent.KEYCODE_VOLUME_DOWN && keyCode != KeyEvent.KEYCODE_VOLUME_UP) {
+            return super.onKeyDown(keyCode, event)
+        }
+        if (event.repeatCount == 0) shutter()
+        return true
+    }
+
+    private fun shutter() {
+        when {
+            secondsLeft > 0 -> cancelTimer()
+            timerSeconds > 0 -> {
+                secondsLeft = timerSeconds
+                tick.run()
+            }
+            else -> camera?.takePhoto(rotation)
+        }
+    }
+
+    private val tick = object : Runnable {
+        override fun run() {
+            if (secondsLeft == 0) {
+                countdown.visibility = View.GONE
+                camera?.takePhoto(rotation)
+                return
+            }
+            countdown.text = secondsLeft.toString()
+            countdown.visibility = View.VISIBLE
+            secondsLeft--
+            handler.postDelayed(this, 1000)
+        }
+    }
+
+    private fun cancelTimer() {
+        handler.removeCallbacks(tick)
+        secondsLeft = 0
+        countdown.visibility = View.GONE
+    }
+
+    override fun onExposure(iso: Int, exposureNs: Long) {
+        val seconds = exposureNs / 1e9
+        val shutter = if (seconds <= 0) "" else "  1/${(1 / seconds).roundToInt()}s"
+        info.text = "ISO $iso$shutter  ${(28 * settings.zoom).roundToInt()}mm"
+    }
+
+    override fun onFocus(success: Boolean) {
+        focusRing.setBackgroundResource(if (success) R.drawable.focus_ring_ok else R.drawable.focus_ring)
+        focusRing.animate().alpha(0f).setStartDelay(600).setDuration(300).start()
+    }
+
+    override fun onCaptured() {
+        sound.play(MediaActionSound.SHUTTER_CLICK)
+        preview.animate().alpha(.2f).setDuration(40).withEndAction {
+            preview.animate().alpha(1f).setDuration(120).start()
+        }.start()
+    }
+
+    override fun onShotReady(file: File) = queue.enqueue(file)
+
+    override fun onError(message: String) = toast(message)
+
+    override fun onQueueChanged(waiting: Int) {
+        queueText.text = when (waiting) {
+            0 -> savedMessage
+            1 -> "Developing 1 photo..."
+            else -> "Developing $waiting photos..."
+        }
+    }
+
+    override fun onPhotoSaved(uri: Uri, millis: Long) {
+        showLastPhoto(uri)
+        savedMessage = String.format(Locale.US, "Saved in %.1fs", millis / 1000f) // shown once the queue is empty
+    }
+
+    override fun onPhotoFailed(message: String) {
+        savedMessage = ""
+        toast("A photo could not be processed: $message")
+    }
+
+    // ---- Last photo ----
+
+    private fun findLastPhoto() {
+        val images = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        contentResolver.query(
+            images, arrayOf(MediaStore.Images.Media._ID),
+            "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? AND ${MediaStore.Images.Media.MIME_TYPE} = ?",
+            arrayOf("Pictures/FZLook%", "image/jpeg"), "${MediaStore.Images.Media.DATE_ADDED} DESC"
+        )?.use { if (it.moveToFirst()) showLastPhoto(ContentUris.withAppendedId(images, it.getLong(0))) }
+    }
+
+    private fun showLastPhoto(uri: Uri) {
+        try {
+            lastPhoto.setImageBitmap(contentResolver.loadThumbnail(uri, Size(256, 256), null))
+            lastUri = uri
+        } catch (e: java.io.IOException) {
+            lastUri = null // deleted in the gallery
+        }
+    }
+
+    private fun openLastPhoto() {
+        val uri = lastUri ?: return
+        try {
+            startActivity(
+                Intent(Intent.ACTION_VIEW).setDataAndType(uri, "image/jpeg")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            )
+        } catch (e: android.content.ActivityNotFoundException) {
+            toast("No gallery app found")
+        }
+    }
+
+    private fun toast(message: String) {
+        if (!isDestroyed) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
 
     companion object {
-        private const val TAG = "FzLook"
-        private const val JPEG_QUALITY = 82
+        private val ISO_STEPS = listOf(100, 200, 400, 800, 1600, 3200)
+
+        // The FZ55 goes to 30 s; this phone's RAW stops near 1/7 s.
+        private val SHUTTER_STEPS = listOf(2000, 1000, 500, 250, 125, 60, 30, 15, 8)
+            .map { "1/${it}s" to 1_000_000_000L / it }
+        private const val DEFAULT_SHUTTER = 4
+
+        /** Same curve, saturation, shadow tint and falloff as fzengine.cpp. */
+        private const val PREVIEW_LOOK = """
+            uniform shader content;
+            uniform float2 size;
+            half4 main(float2 p) {
+                float3 c = float3(content.eval(p).rgb);
+                c = clamp((c * 0.62 + c * c * (3.0 - 2.0 * c) * 0.38) * 1.03, 0.0, 1.0);
+                float y = dot(c, float3(0.299, 0.587, 0.114));
+                c = y + (c - y) * 1.12;
+                float dark = max(0.0, 1.0 - y / 0.43);
+                float cb = -0.0137 * dark;
+                float cr = -0.0196 * dark;
+                c += float3(1.402 * cr, -0.344 * cb - 0.714 * cr, 1.772 * cb);
+                float2 d = (p / size - 0.5) * 2.0;
+                float r2 = dot(d, d) * 0.5;
+                c *= 1.0 - 0.06 * r2 * r2;
+                return half4(half3(clamp(c, 0.0, 1.0)), 1.0);
+            }
+        """
     }
 }

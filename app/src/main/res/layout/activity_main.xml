@@ -1,61 +1,128 @@
 <?xml version="1.0" encoding="utf-8"?>
-<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#000000">
-
-    <androidx.camera.view.PreviewView
-        android:id="@+id/preview"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent" />
-
-    <View
-        android:id="@+id/focusRing"
-        android:layout_width="80dp"
-        android:layout_height="80dp"
-        android:background="@drawable/focus_ring"
-        android:visibility="invisible" />
+    android:background="#000000"
+    android:fitsSystemWindows="true"
+    android:orientation="vertical">
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_gravity="bottom"
-        android:background="#66000000"
-        android:orientation="vertical"
-        android:padding="12dp">
+        android:orientation="horizontal">
 
-        <SeekBar
-            android:id="@+id/exposureBar"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:contentDescription="Exposure compensation"
-            android:visibility="gone" />
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:gravity="center"
-            android:orientation="horizontal">
-
-            <Button
-                android:id="@+id/btnFlash"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginEnd="12dp"
-                android:text="Flash: off" />
-
-            <Button
-                android:id="@+id/btnShutter"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginEnd="12dp"
-                android:text="Capture" />
-
-            <Button
-                android:id="@+id/btnLook"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="Look: on" />
-        </LinearLayout>
+        <Button android:id="@+id/flash" style="@style/Option" />
+        <Button android:id="@+id/timer" style="@style/Option" />
+        <Button android:id="@+id/dng" style="@style/Option" />
+        <Button android:id="@+id/mode" style="@style/Option" />
     </LinearLayout>
-</FrameLayout>
+
+    <!-- The preview is always 3:4 upright, like the photo. -->
+    <FrameLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1">
+
+        <com.example.fzlook.PreviewView
+            android:id="@+id/preview"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:layout_gravity="center"
+            android:contentDescription="Camera preview. Tap to focus, pinch to zoom." />
+
+        <View
+            android:id="@+id/focusRing"
+            android:layout_width="80dp"
+            android:layout_height="80dp"
+            android:background="@drawable/focus_ring"
+            android:visibility="invisible" />
+
+        <TextView
+            android:id="@+id/countdown"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:shadowColor="#000000"
+            android:shadowRadius="12"
+            android:textColor="#FFFFFF"
+            android:textSize="96sp"
+            android:visibility="gone" />
+    </FrameLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:paddingHorizontal="16dp"
+        android:paddingTop="4dp">
+
+        <TextView
+            android:id="@+id/info"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:textColor="#DDDDDD"
+            android:textSize="13sp" />
+
+        <TextView
+            android:id="@+id/queue"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textColor="#FFC83C"
+            android:textSize="13sp" />
+    </LinearLayout>
+
+    <LinearLayout style="@style/SliderRow">
+
+        <TextView android:id="@+id/label1" style="@style/SliderLabel" />
+        <SeekBar android:id="@+id/slider1" style="@style/Slider" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/manualRow"
+        style="@style/SliderRow"
+        android:visibility="gone">
+
+        <TextView android:id="@+id/label2" style="@style/SliderLabel" />
+        <SeekBar
+            android:id="@+id/slider2"
+            style="@style/Slider"
+            android:contentDescription="Shutter speed" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center"
+        android:orientation="horizontal">
+
+        <Button android:id="@+id/zoom28" style="@style/Zoom" android:text="28mm" />
+        <Button android:id="@+id/zoom50" style="@style/Zoom" android:text="50mm" />
+        <Button android:id="@+id/zoom140" style="@style/Zoom" android:text="140mm" />
+    </LinearLayout>
+
+    <FrameLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingHorizontal="24dp"
+        android:paddingBottom="20dp"
+        android:paddingTop="4dp">
+
+        <ImageButton
+            android:id="@+id/lastPhoto"
+            android:layout_width="60dp"
+            android:layout_height="60dp"
+            android:layout_gravity="center_vertical|start"
+            android:background="#222222"
+            android:contentDescription="Open the last photo"
+            android:scaleType="centerCrop" />
+
+        <ImageButton
+            android:id="@+id/shutter"
+            android:layout_width="76dp"
+            android:layout_height="76dp"
+            android:layout_gravity="center"
+            android:background="@drawable/shutter"
+            android:contentDescription="Take photo" />
+    </FrameLayout>
+</LinearLayout>

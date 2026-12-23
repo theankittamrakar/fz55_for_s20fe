@@ -32,6 +32,14 @@ These come from uncontrolled scenes, so texture contaminates some noise figures.
 
 **Light [arithmetic]:** (3.9/1.8)^2 x (39.5/28.1) = about 6.6x more light than the FZ55 at the same shutter speed. One frame should be cleaner than the target, so there is room to add the FZ55's noise.
 
+## Phone check results (2026-12-23, Android 13)
+- **Main camera:** highest support level (LEVEL_3), RAW works: 4032x3024, 10-bit, black 64, white 1023. Files show normal unsmoothed sensor noise. Measured noise is within about 10% (shot) and 25% (read) of the reported profile.
+- **3x camera: not visible to apps.** Only ids 0-3 exist (main, ultrawide, two views of the front camera). Zoom therefore crops the main camera.
+- **Ultrawide:** RAW works, but its reported read noise is about 10x too high. Do not trust that profile.
+- **Longest RAW exposure is 0.147 s** on the main camera (0.67 s ultrawide), so the FZ55's 4-30 s exposures would need several frames added together.
+
+The original check list follows.
+
 ## Check first, on the phone
 Done by "FZ Check", a second icon in the APK. It writes a report and test DNGs to the phone; no USB or adb needed.
 1. RAW on the main camera. **If missing, stop: approach 1 does not work.**
@@ -81,8 +89,14 @@ The preview will not match the final photo exactly; fine noise and smearing are 
 
 ## Known limits
 - The LED cannot fully copy the FZ55's flash. Flash shots will be the weakest match.
-- 140mm will be softer than an FZ55, most of all without the 3x camera.
+- 140mm uses only about 1/27 of the main sensor's area (under 0.5MP). It will be much softer than an FZ55. 50mm is fine.
 - The phone's focus blur differs from a small sensor's; close-ups will have more background blur.
+
+## Built in the first version
+Capture queue, auto and manual ISO/shutter, zoom, flash, timer, tap to focus, DNG copies, live colour preview, look engine.
+**Not built yet:** in-app gallery, re-processing old DNGs, manual white balance and focus, exposures beyond 0.147 s, look-strength settings.
+**Estimates, not measurements:** tone curve, saturation, auto brightness target, manual brightness (`MANUAL_GAIN`), flash ISO cap of 400.
+The live preview uses Android's RuntimeShader instead of OpenGL, and Android's own JPEG encoder writes 4:2:2, so libjpeg-turbo is not needed.
 
 ## Order of work
 1. **Proof:** FZ Check build: capability report plus test DNGs from each lens.

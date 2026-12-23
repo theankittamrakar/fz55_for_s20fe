@@ -14,8 +14,17 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.7"
-      - name: Build debug APK
-        run: gradle assembleDebug --no-daemon
+      # Same signing key every time, so a new build installs over the old one.
+      - name: Restore signing key
+        env:
+          KEY: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEY" ]; then
+            mkdir -p ~/.android
+            echo "$KEY" | base64 -d > ~/.android/debug.keystore
+          fi
+      - name: Test and build debug APK
+        run: gradle testDebugUnitTest assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
           name: fzlook-debug-apk

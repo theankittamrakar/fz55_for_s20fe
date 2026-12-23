@@ -1,0 +1,76 @@
+package com.example.fzlook
+
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.channels.Channels
+
+/** Everything needed to process a photo later, even after the app has been closed. */
+class Shot(
+    val name: String,
+    val width: Int,
+    val height: Int,
+    val cfa: IntArray,
+    val params: FloatArray, // order: see jni.cpp
+    val exifOrientation: Int,
+    val takenAt: Long,
+    val phoneIso: Int,
+    val exposureNs: Long,
+    val equivalentMm: Int,
+    val flash: Boolean,
+    val raw: ByteBuffer // direct, native byte order, no row padding
+) {
+    fun writeTo(file: File) {
+        val part = File(file.path + ".part")
+        part.outputStream().use { stream ->
+            val out = DataOutputStream(stream.buffered())
+            out.writeInt(VERSION)
+            out.writeUTF(name)
+            out.writeInt(width)
+            out.writeInt(height)
+            cfa.forEach(out::writeInt)
+            out.writeInt(params.size)
+            params.forEach(out::writeFloat)
+            out.writeInt(exifOrientation)
+            out.writeLong(takenAt)
+            out.writeInt(phoneIso)
+            out.writeLong(exposureNs)
+            out.writeInt(equivalentMm)
+            out.writeBoolean(flash)
+            out.flush()
+            val pixels = raw.duplicate().apply { rewind() }
+            while (pixels.hasRemaining()) stream.channel.write(pixels)
+            stream.fd.sync()
+        }
+        if (!part.renameTo(file)) throw IOException("could not save the photo data")
+    }
+
+    companion object {
+        private const val VERSION = 1
+
+        fun readFrom(file: File): Shot = file.inputStream().use { stream ->
+            // Unbuffered on purpose: the pixels are read from the same stream afterwards.
+            val input = DataInputStream(stream)
+            if (input.readInt() != VERSION) throw IOException("unknown photo data version")
+            val name = input.readUTF()
+            val width = input.readInt()
+            val height = input.readInt()
+            val cfa = IntArray(4) { input.readInt() }
+            val params = FloatArray(input.readInt()) { input.readFloat() }
+            val orientation = input.readInt()
+            val takenAt = input.readLong()
+            val iso = input.readInt()
+            val exposure = input.readLong()
+            val mm = input.readInt()
+            val flash = input.readBoolean()
+            val raw = ByteBuffer.allocateDirect(width * height * 2).order(ByteOrder.nativeOrder())
+            val channel = Channels.newChannel(stream)
+            while (raw.hasRemaining()) if (channel.read(raw) < 0) throw IOException("photo data is cut short")
+            raw.rewind()
+            Shot(name, width, height, cfa, params, orientation, takenAt, iso, exposure, mm, flash, raw)
+        }
+    }
+}

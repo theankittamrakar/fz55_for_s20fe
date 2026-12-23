@@ -1,25 +1,24 @@
-# FZ Look: simple camera app (S20 FE)
+# FZ Look
 
-Takes a photo with CameraX, then applies an FZ55-style look (soft detail, flat contrast,
-lifted blacks, slight vignette, grain that scales with the ISO of the shot) and saves it to
-Pictures/FZLook. Buttons: Flash on/off, Capture, Look on/off.
+A camera app for one phone, the Snapdragon Galaxy S20 FE 5G (SM-G781B), that imitates the
+Kodak PIXPRO FZ55. It takes one RAW frame and does all the processing itself: lens softness,
+sensor noise, smearing noise reduction, colour and contrast.
 
-## Build the APK with no Android Studio (GitHub Actions)
-1. Create a free GitHub account and a new repository (private is fine).
-2. Upload everything in this folder to the repository. IMPORTANT: the file
-   `.github/workflows/build.yml` must exist. Dot-folders are often hidden when you drag
-   files in. If it is missing, click "Add file > Create new file", type the name
-   `.github/workflows/build.yml`, and paste the contents of `github-workflow-build.yml.txt`.
-3. Open the repository's Actions tab. A "Build APK" run starts on every push. You can also
-   start it manually with "Run workflow".
-4. When it turns green, open the run and download the artifact `fzlook-debug-apk` (a zip).
-5. Unzip it on your phone and install `app-debug.apk` (allow "install unknown apps" for your
-   file manager or browser when asked).
+- **Photos** go to `Pictures/FZLook`. With "RAW kept" on, each also saves a DNG of about 24 MB.
+- **Auto** has a brightness slider. **Manual** has the FZ55's ISO and shutter speed.
+- **Volume keys** take a photo. Tap to focus, pinch to zoom.
+- The live preview shows colour and contrast only. Noise and smearing appear in the saved photo.
 
-If the build fails, open the failed step and copy the red error lines, then paste them to
-Claude to get a fix.
+## Getting the APK
+GitHub Actions builds every push. Open the run in the Actions tab and download
+`fzlook-debug-apk`. Builds are signed with the key in the `DEBUG_KEYSTORE_BASE64` repository
+secret, so updates install over each other. Without that secret each build needs an uninstall first.
 
 ## Tuning the look
-Everything is a constant at the top of
-`app/src/main/java/com/example/fzlook/FzLook.kt`: saturation, contrast, black lift,
-softness, grain, vignette. Edit the numbers on GitHub and the Actions tab builds a new APK.
+The settings are in `app/src/main/cpp/fzengine.h`. To try them on a computer:
+
+    g++ -std=c++17 -O3 -march=native -ffast-math -pthread tools/fzcli.cpp app/src/main/cpp/fzengine.cpp -o fzcli
+    python tools/render.py ./fzcli photo.dng out.jpg sharpen=0.5 saturation=1.2
+    python tests/test_engine.py ./fzcli     # compares with figures measured on real FZ55 photos
+
+Python needs `rawpy numpy scipy pillow`, plus `exiftool`. The design and measurements are in `docs/`.
