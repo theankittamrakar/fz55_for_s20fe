@@ -20,8 +20,8 @@ jobs:
           KEY: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
           if [ -n "$KEY" ]; then
-            mkdir -p ~/.android
-            echo "$KEY" | base64 -d > ~/.android/debug.keystore
+            echo "$KEY" | base64 -d > "$RUNNER_TEMP/debug.keystore"
+            echo "DEBUG_KEYSTORE=$RUNNER_TEMP/debug.keystore" >> "$GITHUB_ENV"
           fi
       - name: Test and build debug APK
         run: gradle testDebugUnitTest assembleDebug --no-daemon

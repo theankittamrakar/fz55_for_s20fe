@@ -16,6 +16,16 @@ android {
         ndk { abiFilters += "arm64-v8a" }
     }
 
+    // Set by GitHub Actions. Without it Gradle makes a throwaway key, as usual.
+    System.getenv("DEBUG_KEYSTORE")?.let { path ->
+        signingConfigs.getByName("debug") {
+            storeFile = file(path)
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
