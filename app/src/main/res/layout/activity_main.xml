@@ -184,7 +184,6 @@
                 android:layout_width="72dp"
                 android:layout_height="56dp"
                 android:layout_gravity="center_vertical|end"
-                android:layout_marginEnd="-8dp"
                 android:background="@drawable/chip_zoom"
                 android:gravity="center"
                 android:textColor="@color/text"
