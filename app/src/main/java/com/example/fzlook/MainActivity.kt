@@ -17,6 +17,9 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.SpannableStringBuilder
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
 import android.util.Size
 import android.view.GestureDetector
 import android.view.HapticFeedbackConstants
@@ -38,7 +41,11 @@ import java.io.File
 import java.util.Locale
 import kotlin.concurrent.thread
 import kotlin.math.abs
+import kotlin.math.log2
+import kotlin.math.pow
 import kotlin.math.roundToInt
+
+private enum class Knob(val label: String) { ISO("ISO"), SHUTTER("SHUTTER"), EV("EV"), FOCUS("FOCUS"), WB("WB") }
 
 class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Listener {
 
@@ -53,8 +60,13 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
     private val shutter by lazy { findViewById<ShutterButton>(R.id.shutter) }
     private val flash by lazy { findViewById<ImageButton>(R.id.flash) }
     private val timer by lazy { findViewById<ImageButton>(R.id.timer) }
-    private val dial1 by lazy { findViewById<DialView>(R.id.dial1) }
-    private val dial2 by lazy { findViewById<DialView>(R.id.dial2) }
+    private val dial by lazy { findViewById<DialView>(R.id.dial) }
+    private val chips by lazy {
+        mapOf(
+            Knob.ISO to R.id.proIso, Knob.SHUTTER to R.id.proShutter, Knob.EV to R.id.proEv,
+            Knob.FOCUS to R.id.proFocus, Knob.WB to R.id.proWb
+        ).mapValues { findViewById<TextView>(it.value) }
+    }
     private val sheet by lazy { findViewById<View>(R.id.sheet) }
     private val scrim by lazy { findViewById<View>(R.id.scrim) }
     private val zoomChips by lazy {
@@ -69,6 +81,11 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
     private var rotation = 0
     private var resumed = false
     private var sounds = true
+    private var knob = Knob.ISO
+    private var nowIso = 0
+    private var nowNs = 0L
+    private var offBy = 0f // stops from an average brightness, fully manual only
+    private var longExposure = false
     private val handler = Handler(Looper.getMainLooper())
     private val sound = MediaActionSound()
     private val saved by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
@@ -129,8 +146,9 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
         setUpGestures()
         zoomChips.forEach { (zoom, chip) -> chip.setOnClickListener { tick(it); zoomTo(zoom) } }
         zoomTo(1f)
-        findViewById<View>(R.id.modeAuto).setOnClickListener { tick(it); setManual(false) }
-        findViewById<View>(R.id.modeManual).setOnClickListener { tick(it); setManual(true) }
+        findViewById<View>(R.id.modeAuto).setOnClickListener { tick(it); setPro(false) }
+        findViewById<View>(R.id.modePro).setOnClickListener { tick(it); setPro(true) }
+        chips.forEach { (k, chip) -> chip.setOnClickListener { tick(it); knob = k; showMode() } }
         showMode()
     }
 
@@ -151,9 +169,9 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
     private fun setUpTopBar() {
         flash.setOnClickListener {
             tick(it)
-            // Automatic flash needs automatic exposure, so manual only has off and on.
+            // Automatic flash needs automatic exposure.
             val next = Flash.entries[(settings.flash.ordinal + 1) % 3]
-            change(settings.copy(flash = if (settings.manual != null && next == Flash.AUTO) Flash.ON else next))
+            change(settings.copy(flash = if (settings.ownExposure && next == Flash.AUTO) Flash.ON else next))
             showTopBar()
         }
         timer.setOnClickListener {
@@ -239,40 +257,100 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
         }
     }
 
-    private fun setManual(manual: Boolean) {
-        if (manual == (settings.manual != null)) return
-        change(settings.copy(
-            manual = if (manual) Manual(ISO_STEPS[HOME_ISO], SHUTTER_STEPS[HOME_SHUTTER].second) else null,
-            flash = if (manual && settings.flash == Flash.AUTO) Flash.OFF else settings.flash,
-            ev = 0f
-        ))
-        showTopBar()
+    private fun setPro(on: Boolean) {
+        if (on == (settings.pro != null)) return
+        change(settings.copy(pro = if (on) lastPro else null, ev = 0f))
         showMode()
     }
 
-    /** Automatic has one dial, for brightness. Manual has ISO and shutter speed. */
+    /** Changes one Pro setting and remembers them all for the next visit to Pro. */
+    private fun changePro(edit: (Pro) -> Pro) {
+        val pro = edit(settings.pro ?: return)
+        lastPro = pro
+        val flash = if (pro.ownExposure && settings.flash == Flash.AUTO) Flash.OFF else settings.flash
+        change(settings.copy(pro = pro, flash = flash))
+        showTopBar()
+        showChips()
+    }
+
+    /** Auto has one dial, for brightness. Pro has five settings that take turns on it. */
     private fun showMode() {
-        val manual = settings.manual
-        findViewById<TextView>(R.id.modeAuto).setTextColor(getColor(if (manual == null) R.color.accent else R.color.dim))
-        findViewById<TextView>(R.id.modeManual).setTextColor(getColor(if (manual != null) R.color.accent else R.color.dim))
-        dial2.visibility = if (manual == null) View.GONE else View.VISIBLE
-        if (manual == null) {
-            val labels = (-6..6).map { if (it % 3 == 0) String.format(Locale.US, "%+d", it / 3).replace("+0", "0") else fraction(it) }
-            dial1.show("BRIGHTNESS", labels, (settings.ev * 3).roundToInt() + 6, 6, 4) {
-                change(settings.copy(ev = (it - 6) / 3f))
+        val pro = settings.pro
+        findViewById<TextView>(R.id.modeAuto).setTextColor(getColor(if (pro == null) R.color.accent else R.color.dim))
+        findViewById<TextView>(R.id.modePro).setTextColor(getColor(if (pro != null) R.color.accent else R.color.dim))
+        findViewById<View>(R.id.proRow).visibility = if (pro == null) View.GONE else View.VISIBLE
+        showChips()
+        if (pro == null) return showBrightnessDial("BRIGHTNESS")
+        val auto = "AUTO"
+        when (knob) {
+            Knob.EV -> showBrightnessDial("EV")
+            Knob.ISO -> dial.show("ISO", listOf(auto) + Steps.iso.map { "$it" }, Steps.iso.indexOf(pro.iso) + 1, 0,
+                { it == 0 || it % 3 == 1 }) { at -> changePro { it.copy(iso = Steps.iso.getOrNull(at - 1)) } }
+            Knob.SHUTTER -> dial.show("SHUTTER", listOf(auto) + Steps.shutterNs.map(Steps::shutterName),
+                Steps.shutterNs.indexOf(pro.exposureNs) + 1, 0,
+                { it % 3 == 0 }) { at -> changePro { it.copy(exposureNs = Steps.shutterNs.getOrNull(at - 1)) } }
+            Knob.FOCUS -> {
+                val steps = Steps.focus(camera?.closestFocus ?: 10f)
+                dial.show("FOCUS", listOf(auto) + steps.map(Steps::focusName), steps.indexOf(pro.focus) + 1, 0,
+                    { it == 0 || it % 6 == 1 }) { at -> changePro { it.copy(focus = steps.getOrNull(at - 1)) } }
             }
-        } else {
-            dial1.show("ISO", ISO_STEPS.map { "$it" }, ISO_STEPS.indexOf(manual.iso), HOME_ISO, 5) {
-                change(settings.copy(manual = settings.manual?.copy(iso = ISO_STEPS[it])))
-            }
-            val at = SHUTTER_STEPS.indexOfFirst { it.second == manual.exposureNs }
-            dial2.show("SHUTTER", SHUTTER_STEPS.map { it.first }, at, HOME_SHUTTER, 5) {
-                change(settings.copy(manual = settings.manual?.copy(exposureNs = SHUTTER_STEPS[it].second)))
-            }
+            Knob.WB -> dial.show("WB", listOf(auto) + Steps.kelvin.map { "${it}K" }, Steps.kelvin.indexOf(pro.kelvin) + 1, 0,
+                { it == 0 || it % 5 == 3 }) { at -> changePro { it.copy(kelvin = Steps.kelvin.getOrNull(at - 1)) } }
         }
     }
 
-    private fun fraction(thirds: Int) = String.format(Locale.US, "%+.1f", thirds / 3f)
+    private fun showBrightnessDial(title: String) {
+        val steps = (-20..20).toList() // tenths of a stop
+        dial.show(title, steps.map(::stops), (settings.ev * 10).roundToInt() + 20, 20, { it % 5 == 0 }) {
+            change(settings.copy(ev = steps[it] / 10f))
+            showChips()
+        }
+    }
+
+    private fun stops(tenths: Int) = if (tenths == 0) "0" else String.format(Locale.US, "%+.1f", tenths / 10f)
+
+    /** Yellow marks a setting fixed by hand. White ones are automatic and show what the phone chose. */
+    private fun showChips() {
+        val pro = settings.pro ?: return
+        for ((k, chip) in chips) {
+            val (value, fixed) = when (k) {
+                Knob.ISO -> (if (nowIso > 0) "${pro.iso ?: nowIso}" else "-") to (pro.iso != null)
+                Knob.SHUTTER -> Steps.shutterName(pro.exposureNs ?: nowNs) to (pro.exposureNs != null)
+                // With ISO and shutter both fixed there is nothing left to adjust, so EV becomes a light meter.
+                Knob.EV -> if (pro.fullyManual) stops((offBy * 10).roundToInt().coerceIn(-50, 50)) to false
+                else stops((settings.ev * 10).roundToInt()) to (settings.ev != 0f)
+                Knob.FOCUS -> (pro.focus?.let(Steps::focusName) ?: "Auto") to (pro.focus != null)
+                Knob.WB -> (pro.kelvin?.let { "${it}K" } ?: "Auto") to (pro.kelvin != null)
+            }
+            val name = if (k == Knob.EV && pro.fullyManual) "METER" else k.label
+            chip.text = SpannableStringBuilder("$name\n$value").apply {
+                setSpan(RelativeSizeSpan(.72f), 0, name.length, 0)
+                setSpan(ForegroundColorSpan(getColor(if (k == knob) R.color.accent else R.color.dim)), 0, name.length, 0)
+                setSpan(ForegroundColorSpan(getColor(if (fixed) R.color.accent else R.color.text)), name.length, length, 0)
+            }
+            chip.contentDescription = "$name $value" + if (fixed) ", set by hand" else ""
+            chip.isSelected = k == knob
+        }
+    }
+
+    /** With a fixed ISO or shutter the phone stops metering, so the app measures the preview itself. */
+    private val measure = object : Runnable {
+        override fun run() {
+            handler.postDelayed(this, 200)
+            if (!settings.ownExposure || longExposure || !preview.isAvailable) return
+            val small = preview.getBitmap(24, 32) ?: return
+            val pixels = IntArray(24 * 32)
+            small.getPixels(pixels, 0, 24, 0, 0, 24, 32)
+            small.recycle()
+            var sum = 0.0
+            for (p in pixels) {
+                val v = (.299 * (p shr 16 and 255) + .587 * (p shr 8 and 255) + .114 * (p and 255)) / 255
+                sum += log2(v.pow(2.2) + .002)
+            }
+            offBy = (sum / pixels.size - log2(.16)).toFloat()
+            camera?.meter(offBy)
+        }
+    }
 
     @SuppressLint("ClickableViewAccessibility") // the zoom chips and shutter cover the same actions
     private fun setUpGestures() {
@@ -332,6 +410,7 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
         super.onResume()
         resumed = true
         orientation.enable()
+        handler.post(measure)
         queue.listener = this
         showNewestPhoto()
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
@@ -347,6 +426,7 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
 
     override fun onPause() {
         resumed = false
+        handler.removeCallbacks(measure)
         cancelTimer()
         orientation.disable()
         camera?.close()
@@ -390,6 +470,7 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
 
     private fun press() {
         when {
+            longExposure -> camera?.finishLongExposure()
             secondsLeft > 0 -> cancelTimer()
             timerSeconds > 0 -> {
                 secondsLeft = timerSeconds
@@ -424,9 +505,19 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
     }
 
     override fun onExposure(iso: Int, exposureNs: Long) {
-        val seconds = exposureNs / 1e9
-        val speed = if (seconds <= 0) "" else "1/${(1 / seconds).roundToInt()}  "
-        info.text = "${speed}ISO $iso  ${(28 * settings.zoom).roundToInt()}mm"
+        if (longExposure) return // its message stays up
+        nowIso = iso
+        nowNs = exposureNs
+        val zoom = "${(28 * settings.zoom).roundToInt()}mm"
+        // Pro shows these on its own buttons.
+        info.text = if (settings.pro != null) zoom else "${Steps.shutterName(exposureNs)}  ISO $iso  $zoom"
+        showChips()
+    }
+
+    override fun onLongExposure(done: Float) {
+        longExposure = done < 1
+        shutter.progress = if (longExposure) done else null
+        info.text = if (longExposure) "Hold still. Press again to finish early." else ""
     }
 
     override fun onFocus(success: Boolean) {
@@ -456,6 +547,10 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
 
     override fun onBusy(busy: Boolean) {
         shutter.busy = busy
+        if (!busy) {
+            longExposure = false
+            shutter.progress = null
+        }
         shutter.stateDescription = if (busy) "Saving, press again to queue another photo" else null
     }
 
@@ -496,13 +591,7 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
     }
 
     companion object {
-        private val ISO_STEPS = listOf(100, 200, 400, 800, 1600, 3200)
-        private const val HOME_ISO = 0
-
-        // The FZ55 goes to 30 s; this phone's RAW stops near 1/7 s.
-        private val SHUTTER_STEPS = listOf(2000, 1000, 500, 250, 125, 60, 30, 15, 8)
-            .map { "1/$it" to 1_000_000_000L / it }
-        private const val HOME_SHUTTER = 4
+        private var lastPro = Pro()
 
         /** The phone's preview already has contrast, so this adds only part of the engine's curve. */
         private const val PREVIEW_LOOK = """

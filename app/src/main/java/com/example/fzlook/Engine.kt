@@ -22,6 +22,14 @@ object Engine {
         black: Float, white: Float, noiseS: Float, noiseO: Float, out: ByteBuffer
     ): FloatArray
 
+    /** Averaged long exposures keep 6 extra bits. */
+    const val LONG_SCALE = 64f
+
+    /** Adds one frame to [sum], which holds a 32-bit total for each sample. */
+    external fun addFrame(frame: ByteBuffer, width: Int, height: Int, stride: Int, sum: ByteBuffer)
+
+    external fun average(sum: ByteBuffer, width: Int, height: Int, frames: Int, out: ByteBuffer)
+
     /** Fills [out] (WIDTH * HEIGHT * 2 bytes) with a YUY2 image. */
     external fun render(raw: ByteBuffer, width: Int, height: Int, cfa: IntArray, params: FloatArray, out: ByteArray)
 }

@@ -5,7 +5,10 @@ Kodak PIXPRO FZ55. It takes a burst of 4 to 8 RAW frames, merges them into one c
 and does all the processing itself: lens softness, light noise, colour and contrast.
 
 - **Photos** go to `Pictures/FZLook`. With RAW saving on, each also saves one DNG of about 24 MB.
-- **Auto** has a brightness dial. **Manual** has the FZ55's ISO and shutter speed. Tap a dial to reset it.
+- **Auto** has a brightness dial in tenths of a stop.
+- **Pro** has ISO 50-3200, shutter 1/12000 to 30 s, brightness, focus and white balance (2300-10000 K). Each can be fixed
+  or left on AUTO, in any mix. Tap the dial to go back to AUTO. With ISO and shutter both fixed, EV becomes a light meter.
+- **Shutters slower than 1/7 s** add up many frames, because the sensor cannot expose longer. Use a tripod. No RAW copy.
 - **Volume keys** take a photo. Tap to focus, pinch to zoom.
 - **Flash photos** are a single frame, because the flash fires once.
 - **Settings** has grid lines, a date stamp, and a one-frame copy of each photo to compare with.

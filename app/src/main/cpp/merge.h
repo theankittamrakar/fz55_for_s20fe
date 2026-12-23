@@ -26,4 +26,10 @@ int sharpest(const Burst& burst);
 // moved is taken from the reference frame alone, so moving things do not leave ghosts.
 Merged merge(const Burst& burst, uint16_t* out);
 
+// Long exposures: the sensor stops at about 1/7 s, so many frames in a row are added up
+// without lining them up. Movement blurs and lights leave trails, as in one long exposure.
+constexpr int kLongScale = 64;  // the most that still fits 10-bit samples in 16 bits
+void addFrame(const uint16_t* frame, int width, int height, int stride, uint32_t* sum);
+void average(const uint32_t* sum, int width, int height, int frames, uint16_t* out);
+
 }  // namespace fz

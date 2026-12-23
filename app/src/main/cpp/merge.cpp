@@ -227,4 +227,21 @@ Merged merge(const Burst& b, uint16_t* out) {
     return result;
 }
 
+void addFrame(const uint16_t* frame, int width, int height, int stride, uint32_t* sum) {
+    parallelRows(height, [&](int y0, int y1) {
+        for (int y = y0; y < y1; y++) {
+            const uint16_t* f = frame + size_t(y) * stride; uint32_t* s = sum + size_t(y) * width;
+            for (int x = 0; x < width; x++) s[x] += f[x];
+        }
+    });
+}
+
+void average(const uint32_t* sum, int width, int height, int frames, uint16_t* out) {
+    const float k = float(kLongScale) / float(frames);
+    parallelRows(height, [&](int y0, int y1) {
+        for (size_t i = size_t(y0) * width; i < size_t(y1) * width; i++)
+            out[i] = uint16_t(std::min(65535.f, float(sum[i]) * k + .5f));
+    });
+}
+
 }  // namespace fz

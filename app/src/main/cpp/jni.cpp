@@ -85,3 +85,29 @@ Java_com_example_fzlook_Engine_merge(JNIEnv* env, jobject, jobjectArray frames, 
     if (array) env->SetFloatArrayRegion(array, 0, 2, result);
     return array;
 }
+
+// Adds one frame of a long exposure to sum (width * height 32-bit totals).
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_fzlook_Engine_addFrame(JNIEnv* env, jobject, jobject frame, jint width, jint height, jint stride, jobject sum) {
+    const auto* f = static_cast<const uint16_t*>(env->GetDirectBufferAddress(frame));
+    auto* s = static_cast<uint32_t*>(env->GetDirectBufferAddress(sum));
+    if (!f || !s || width < 1 || height < 1 || stride < width ||
+        env->GetDirectBufferCapacity(frame) < (jlong(stride) * (height - 1) + width) * 2 ||
+        env->GetDirectBufferCapacity(sum) < jlong(width) * height * 4) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "bad long exposure buffers");
+        return;
+    }
+    fz::addFrame(f, width, height, stride, s);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_fzlook_Engine_average(JNIEnv* env, jobject, jobject sum, jint width, jint height, jint frames, jobject out) {
+    const auto* s = static_cast<const uint32_t*>(env->GetDirectBufferAddress(sum));
+    auto* o = static_cast<uint16_t*>(env->GetDirectBufferAddress(out));
+    if (!s || !o || frames < 1 || env->GetDirectBufferCapacity(sum) < jlong(width) * height * 4 ||
+        env->GetDirectBufferCapacity(out) < jlong(width) * height * 2) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "bad long exposure buffers");
+        return;
+    }
+    fz::average(s, width, height, frames, o);
+}

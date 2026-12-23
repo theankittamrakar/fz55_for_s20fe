@@ -27,8 +27,37 @@ class LogicTest {
         assertEquals(469f, ColorMath.virtualIso(100, 1.0 / 34, false), 1f)
         assertEquals(3200f, ColorMath.virtualIso(1600, .1, false), 0f)
         assertEquals(400f, ColorMath.virtualIso(1600, .1, true), 0f)
-        assertEquals(50, ColorMath.phoneIsoFor(100, 50, 3200)) // the phone cannot go lower
-        assertEquals(682, ColorMath.phoneIsoFor(3200, 50, 3200))
+    }
+
+    /** Every shutter step reads like a camera's, and long ones split into parts the sensor allows. */
+    @Test fun shutterSteps() {
+        val names = Steps.shutterNs.map(Steps::shutterName)
+        assertEquals(names.size, names.toSet().size)
+        assertEquals(listOf("1/12000", "1/4", "0.3s", "1s", "1.3s", "30s"), listOf(0, 35, 36, 41, 42, names.lastIndex).map(names::get))
+        assertEquals(1 to 100_000_000L, ColorMath.splitExposure(100_000_000L, 146_700_000L))
+        val (frames, each) = ColorMath.splitExposure(30_000_000_000L, 146_700_000L)
+        assertEquals(205, frames)
+        assertEquals(30e9, frames * each.toDouble(), 1e3)
+        for (i in 1 until Steps.shutterNs.size) {
+            val ratio = Steps.shutterNs[i].toDouble() / Steps.shutterNs[i - 1]
+            assertEquals("step $i", 1.26, ratio, .13) // a third of a stop, give or take the usual rounding
+        }
+    }
+
+    @Test fun kelvinToNeutral() {
+        val c1 = doubleArrayOf(.678711, -.164063, -.0810547, -.393555, 1.19336, .166016, -.101563, .268555, .454102)
+        val c2 = doubleArrayOf(1.28027, -.634766, .041992, -.348633, 1.23633, .411133, -.0625, .203125, .606445)
+        val all = Steps.kelvin.map { ColorMath.neutralFor(it, c1, c2) }
+        // Warmer light has more red and less blue, all the way along the dial.
+        for (i in 1 until all.size) {
+            assertEquals("red at ${Steps.kelvin[i]}", true, all[i][0] < all[i - 1][0])
+            assertEquals("blue at ${Steps.kelvin[i]}", true, all[i][2] > all[i - 1][2])
+        }
+        // D65 daylight (.95047, 1, 1.08883) through c1 is exactly .393 and .666. A glowing body
+        // at 6500 K is slightly pinker than daylight.
+        val day = ColorMath.neutralFor(6500, c1, c2)
+        assertEquals(.393, day[0], .02)
+        assertEquals(.666, day[2], .02)
     }
 
     @Test fun burstPlan() {

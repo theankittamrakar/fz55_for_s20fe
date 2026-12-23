@@ -32,10 +32,11 @@ class ScreenshotTest {
         val root = activity.window.decorView
         activity.onExposure(200, 16_666_666L)
         save(root, "1-auto")
-        activity.findViewById<View>(R.id.modeManual).performClick()
+        activity.findViewById<View>(R.id.modePro).performClick()
+        activity.findViewById<View>(R.id.proShutter).performClick()
         activity.onBusy(true)
         activity.onQueueChanged(2)
-        save(root, "2-manual")
+        save(root, "2-pro")
         activity.findViewById<View>(R.id.options).performClick()
         ShadowLooper.runUiThreadTasksIncludingDelayedTasks()
         save(root, "3-settings")

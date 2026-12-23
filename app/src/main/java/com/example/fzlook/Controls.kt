@@ -50,22 +50,23 @@ class FinderFrame(context: Context, attrs: AttributeSet?) : FrameLayout(context,
     }
 }
 
-/** A ruler you roll with a thumb. It clicks at every step, like a real camera dial. */
+/** A ruler you roll with a thumb. Every mark is a setting, and each one clicks. */
 class DialView(context: Context, attrs: AttributeSet?) : View(context, attrs) {
     private val dp = resources.displayMetrics.density
-    private val gap = 13 * dp
+    private val gap = 16 * dp
     private val accent = ContextCompat.getColor(context, R.color.accent)
     private val tick = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeWidth = 1.5f * dp; strokeCap = Paint.Cap.ROUND }
     private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = 12 * resources.displayMetrics.scaledDensity
         textAlign = Paint.Align.CENTER
         isFakeBoldText = true
     }
 
+    private val smallText = 12 * resources.displayMetrics.scaledDensity
+    private val bigText = 14 * resources.displayMetrics.scaledDensity
     private var title = ""
     private var labels = listOf("")
     private var home = 0
-    private var minor = 1 // ticks between two steps, for looks
+    private var numbered: (Int) -> Boolean = { true }
     private var position = 0f // in steps
     private var index = 0
     private var onChange: (Int) -> Unit = {}
@@ -79,13 +80,16 @@ class DialView(context: Context, attrs: AttributeSet?) : View(context, attrs) {
         setOnClickListener { if (index != home) rollTo(home) } // a tap goes back to the start
     }
 
-    /** [spacing] is how many tick gaps apart the steps sit. */
-    fun show(title: String, labels: List<String>, selected: Int, home: Int, spacing: Int, onChange: (Int) -> Unit) {
+    /** [home] is where a tap returns to. [numbered] picks the marks that get a label. */
+    fun show(
+        title: String, labels: List<String>, selected: Int, home: Int,
+        numbered: (Int) -> Boolean, onChange: (Int) -> Unit
+    ) {
         settle?.cancel()
         this.title = title
         this.labels = labels
         this.home = home
-        this.minor = spacing
+        this.numbered = numbered
         this.onChange = onChange
         index = selected
         position = selected.toFloat()
@@ -121,7 +125,6 @@ class DialView(context: Context, attrs: AttributeSet?) : View(context, attrs) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        val step = gap * minor
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 settle?.cancel()
@@ -133,13 +136,13 @@ class DialView(context: Context, attrs: AttributeSet?) : View(context, attrs) {
                 velocity?.addMovement(event)
                 if (!moved && abs(event.x - lastX) < 6 * dp) return true
                 moved = true
-                moveTo(position - (event.x - lastX) / step)
+                moveTo(position - (event.x - lastX) / gap)
                 lastX = event.x
             }
             MotionEvent.ACTION_UP -> {
                 if (moved) {
                     velocity?.computeCurrentVelocity(1000)
-                    val glide = -(velocity?.xVelocity ?: 0f) * .12f / step
+                    val glide = -(velocity?.xVelocity ?: 0f) * .18f / gap
                     rollTo((position + glide).roundToInt().coerceIn(0, labels.lastIndex))
                 } else performClick()
                 endTouch()
@@ -160,25 +163,26 @@ class DialView(context: Context, attrs: AttributeSet?) : View(context, attrs) {
     override fun onDraw(canvas: Canvas) {
         val centre = width / 2f
         val base = height - 6 * dp
-        val from = ((position * minor) - centre / gap).toInt() - 1
-        val to = ((position * minor) + centre / gap).toInt() + 1
-        val room = text.measureText("$title ${labels[index]}") / 2 + 10 * dp // kept clear for the chosen label
-        for (i in maxOf(0, from)..minOf(labels.lastIndex * minor, to)) {
-            val x = centre + (i - position * minor) * gap
+        val chosenLabel = "$title  ${labels[index]}"
+        text.textSize = bigText
+        val room = text.measureText(chosenLabel) / 2 + 10 * dp // kept clear for the chosen label
+        text.color = accent
+        canvas.drawText(chosenLabel, centre, 18 * dp, text)
+        text.textSize = smallText
+        text.color = 0xFFA8A59C.toInt()
+        val from = (position - centre / gap).toInt() - 1
+        val to = (position + centre / gap).toInt() + 1
+        for (i in maxOf(0, from)..minOf(labels.lastIndex, to)) {
+            val x = centre + (i - position) * gap
             val near = 1 - abs(x - centre) / centre // fades out like a wheel turning away
             if (near <= 0) continue
-            val major = i % minor == 0
+            val major = numbered(i)
             tick.color = 0xFFF2F0EA.toInt()
-            tick.alpha = (near * if (major) 230 else 110).toInt()
+            tick.alpha = (near * if (major) 230 else 130).toInt()
             canvas.drawLine(x, base, x, base - (if (major) 12 else 7) * dp, tick)
-            if (major) {
-                val step = i / minor
-                val chosen = step == index
-                text.color = if (chosen) accent else 0xFFA8A59C.toInt()
-                text.alpha = if (chosen) 255 else (near * 200).toInt()
-                // The chosen label names the dial, so it is always clear what it changes.
-                val label = if (chosen) "$title ${labels[step]}" else labels[step]
-                if (chosen || abs(x - centre) > room + text.measureText(label) / 2) canvas.drawText(label, if (chosen) centre else x, 18 * dp, text)
+            if (major && abs(x - centre) > room + text.measureText(labels[i]) / 2) {
+                text.alpha = (near * 220).toInt()
+                canvas.drawText(labels[i], x, 18 * dp, text)
             }
         }
         tick.color = accent
@@ -236,6 +240,13 @@ class ShutterButton(context: Context, attrs: AttributeSet?) : View(context, attr
             invalidate()
         }
 
+    /** 0..1 fills the ring during a long exposure; null means it is not one. */
+    var progress: Float? = null
+        set(value) {
+            field = value
+            invalidate()
+        }
+
     init {
         isClickable = true
         isFocusable = true
@@ -266,7 +277,8 @@ class ShutterButton(context: Context, attrs: AttributeSet?) : View(context, attr
         canvas.drawCircle(c, c, r, ring)
         if (busy) {
             ring.color = accent
-            canvas.drawArc(c - r, c - r, c + r, c + r, angle - 90, 100f, false, ring)
+            val done = progress
+            canvas.drawArc(c - r, c - r, c + r, c + r, if (done == null) angle - 90 else -90f, if (done == null) 100f else done * 360, false, ring)
         }
         disc.color = 0xFFF2F0EA.toInt()
         canvas.drawCircle(c, c, (r - 7 * dp) * press, disc)

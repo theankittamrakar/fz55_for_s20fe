@@ -62,7 +62,59 @@ object ColorMath {
     fun virtualIso(phoneIso: Int, seconds: Double, flash: Boolean): Float =
         (phoneIso * seconds * 34 * LENS_RATIO).toFloat().coerceIn(100f, if (flash) 400f else 3200f)
 
-    /** Phone ISO that matches an FZ55 at [iso] and the same shutter speed. */
-    fun phoneIsoFor(iso: Int, min: Int, max: Int): Int =
-        Math.round(iso / LENS_RATIO).coerceIn(min, max)
+    /** What the camera sees as neutral under light of [kelvin]: red and blue relative to green. */
+    fun neutralFor(kelvin: Int, color1: DoubleArray, color2: DoubleArray): DoubleArray {
+        val t = 1000.0 / kelvin
+        // Colour of a glowing body (Kim et al. 2002), good from 1667 K up.
+        val x = if (kelvin <= 4000) -.2661239 * t * t * t - .2343589 * t * t + .8776956 * t + .179910
+        else -3.0258469 * t * t * t + 2.1070379 * t * t + .2226347 * t + .240390
+        val y = when {
+            kelvin <= 2222 -> -1.1063814 * x * x * x - 1.34811020 * x * x + 2.18555832 * x - .20219683
+            kelvin <= 4000 -> -.9549476 * x * x * x - 1.37418593 * x * x + 2.09137015 * x - .16748867
+            else -> 3.0817580 * x * x * x - 5.87338670 * x * x + 3.75112997 * x - .37001483
+        }
+        val white = doubleArrayOf(x / y, 1.0, (1 - x - y) / y)
+        val w = ((1.0 / kelvin - 1 / 2856.0) / (1 / 6504.0 - 1 / 2856.0)).coerceIn(0.0, 1.0)
+        val seen = DoubleArray(3) { r -> (0..2).sumOf { (w * color1[r * 3 + it] + (1 - w) * color2[r * 3 + it]) * white[it] } }
+        return DoubleArray(3) { seen[it] / seen[1] }
+    }
+
+    /** Splits an exposure the sensor cannot do in one go into (frames, length of each). */
+    fun splitExposure(exposureNs: Long, longestNs: Long): Pair<Int, Long> {
+        val frames = ((exposureNs + longestNs - 1) / longestNs).toInt().coerceAtLeast(1)
+        return frames to exposureNs / frames
+    }
+}
+
+/** The settings the Pro dials offer, in third stops like other cameras. */
+object Steps {
+    val iso = listOf(50, 64, 80, 100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200)
+
+    private val fractions = listOf(
+        12000, 10000, 8000, 6400, 5000, 4000, 3200, 2500, 2000, 1600, 1250, 1000, 800, 640, 500, 400, 320, 250,
+        200, 160, 125, 100, 80, 60, 50, 40, 30, 25, 20, 15, 13, 10, 8, 6, 5, 4
+    )
+    private val tenths = listOf(3, 4, 5, 6, 8, 10, 13, 16, 20, 25, 32, 40, 50, 60, 80, 100, 130, 150, 200, 250, 300)
+    val shutterNs = fractions.map { 1_000_000_000L / it } + tenths.map { it * 100_000_000L }
+
+    val kelvin = (2300..10000 step 100).toList()
+
+    /** Focus in dioptres (1 / metres), from far away to the closest the lens can do. */
+    fun focus(closest: Float) = (0..60).map { closest * it / 60 }
+
+    fun shutterName(ns: Long): String {
+        val seconds = ns / 1e9
+        val whole = (seconds * 10).roundToInt() % 10 == 0
+        return when {
+            seconds <= 0 -> "-"
+            seconds < .29 -> "1/${(1 / seconds).roundToInt()}"
+            else -> if (whole) "${seconds.roundToInt()}s" else "${(seconds * 10).roundToInt() / 10.0}s"
+        }
+    }
+
+    fun focusName(dioptres: Float): String = when {
+        dioptres < .05f -> "\u221E"
+        dioptres < 1f -> "${(10 / dioptres).roundToInt() / 10.0}m"
+        else -> "${(100 / dioptres).roundToInt()}cm"
+    }
 }

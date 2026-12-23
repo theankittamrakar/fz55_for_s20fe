@@ -120,16 +120,25 @@
             </com.example.fzlook.FinderFrame>
         </FrameLayout>
 
-        <com.example.fzlook.DialView
-            android:id="@+id/dial1"
-            android:layout_width="match_parent"
-            android:layout_height="52dp" />
-
-        <com.example.fzlook.DialView
-            android:id="@+id/dial2"
+        <LinearLayout
+            android:id="@+id/proRow"
             android:layout_width="match_parent"
             android:layout_height="52dp"
-            android:visibility="gone" />
+            android:orientation="horizontal"
+            android:paddingHorizontal="8dp"
+            android:visibility="gone">
+
+            <TextView android:id="@+id/proIso" style="@style/ProChip" />
+            <TextView android:id="@+id/proShutter" style="@style/ProChip" />
+            <TextView android:id="@+id/proEv" style="@style/ProChip" />
+            <TextView android:id="@+id/proFocus" style="@style/ProChip" />
+            <TextView android:id="@+id/proWb" style="@style/ProChip" />
+        </LinearLayout>
+
+        <com.example.fzlook.DialView
+            android:id="@+id/dial"
+            android:layout_width="match_parent"
+            android:layout_height="52dp" />
 
         <FrameLayout
             android:layout_width="match_parent"
@@ -161,7 +170,7 @@
             android:orientation="horizontal">
 
             <TextView android:id="@+id/modeAuto" style="@style/Tab" android:text="AUTO" />
-            <TextView android:id="@+id/modeManual" style="@style/Tab" android:text="MANUAL" />
+            <TextView android:id="@+id/modePro" style="@style/Tab" android:text="PRO" />
         </LinearLayout>
     </LinearLayout>
 

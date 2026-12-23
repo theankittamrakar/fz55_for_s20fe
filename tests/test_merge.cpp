@@ -44,7 +44,19 @@ int main() {
     const double gain = std::sqrt(before / after);
     std::printf("reference %d, %.1f frames agreed, noise %.2fx lower, moving area off by %.4f\n", r, m.frames, gain, ghost / g);
     // Eight frames can at best lower noise 2.83x.
-    const bool ok = gain > 2.4 && m.frames > 6 && std::fabs(ghost / g) < .01;
+    // Long exposure: the average of known frames, including the padded rows.
+    std::vector<uint32_t> total(size_t(W) * H);
+    for (const auto& f : frames) fz::addFrame(f.data(), W, H, STRIDE, total.data());
+    std::vector<uint16_t> mean(size_t(W) * H);
+    fz::average(total.data(), W, H, N, mean.data());
+    bool exact = true;
+    for (size_t i = 0; i < mean.size(); i += 977) {
+        unsigned s = 0;
+        for (const auto& f : frames) s += f[i / W * STRIDE + i % W];
+        exact = exact && std::abs(mean[i] - double(s) * fz::kLongScale / N) <= .51;
+    }
+    std::puts(exact ? "long exposure ok" : "FAIL long exposure");
+    const bool ok = exact && gain > 2.4 && m.frames > 6 && std::fabs(ghost / g) < .01;
     std::puts(ok ? "ok" : "FAIL");
     return !ok;
 }

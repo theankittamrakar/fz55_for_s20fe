@@ -106,6 +106,13 @@ The live preview uses Android's RuntimeShader instead of OpenGL, and Android's o
 - **Tested on** eight handheld bursts from Google's HDR+ dataset (CC BY-SA, not stored here) and two DNGs from the phone.
 - **Still estimates**: contrast 0.5, brightness target 0.18, saturation, manual brightness. No daylight RAW from the phone yet.
 
+## Version 3.1: Pro controls
+- The old manual mode used an imaginary FZ55 ISO scale with six stops. Pro uses the phone's real values in third stops, and every dial mark is a setting.
+- With only one of ISO and shutter fixed, the app meters the preview (24x32 pixels, 5 times a second) and drives the other.
+- `MANUAL_GAIN` went from 1.4 to 3.2: the phone's own metering on a test DNG implies 3.27, so manual photos had been over a stop too dark.
+- White balance uses the black-body curve and the phone's own colour matrices, for both preview and photo.
+- Long exposures sum up to 205 frames unaligned. Untested on the phone: gaps between frames, and black level errors at high gain.
+
 ## Order of work
 1. **Proof:** FZ Check build: capability report plus test DNGs from each lens.
 2. **Look engine** on this computer, tuned against samples. You judge side-by-sides before any app work.
