@@ -162,6 +162,7 @@ class DialView(context: Context, attrs: AttributeSet?) : View(context, attrs) {
         val base = height - 6 * dp
         val from = ((position * minor) - centre / gap).toInt() - 1
         val to = ((position * minor) + centre / gap).toInt() + 1
+        val room = text.measureText("$title ${labels[index]}") / 2 + 10 * dp // kept clear for the chosen label
         for (i in maxOf(0, from)..minOf(labels.lastIndex * minor, to)) {
             val x = centre + (i - position * minor) * gap
             val near = 1 - abs(x - centre) / centre // fades out like a wheel turning away
@@ -177,7 +178,7 @@ class DialView(context: Context, attrs: AttributeSet?) : View(context, attrs) {
                 text.alpha = if (chosen) 255 else (near * 200).toInt()
                 // The chosen label names the dial, so it is always clear what it changes.
                 val label = if (chosen) "$title ${labels[step]}" else labels[step]
-                if (chosen || abs(x - centre) > 54 * dp) canvas.drawText(label, if (chosen) centre else x, 18 * dp, text)
+                if (chosen || abs(x - centre) > room + text.measureText(label) / 2) canvas.drawText(label, if (chosen) centre else x, 18 * dp, text)
             }
         }
         tick.color = accent
