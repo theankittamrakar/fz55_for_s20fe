@@ -33,7 +33,6 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
 import java.util.concurrent.Executors
-import kotlin.math.roundToInt
 
 object Photos {
     /** Everything this app has saved, newest first. */
@@ -46,6 +45,19 @@ object Photos {
             arrayOf("Pictures/FZLook%", "image/jpeg"), "${MediaStore.Images.Media.DATE_ADDED} DESC"
         )?.use { while (it.moveToNext()) found += ContentUris.withAppendedId(images, it.getLong(0)) }
         return found
+    }
+
+    /** The RAW file saved with a photo, if there is one. */
+    fun rawOf(context: Context, photo: Uri): Uri? {
+        val resolver = context.contentResolver
+        val name = resolver.query(photo, arrayOf(MediaStore.Images.Media.DISPLAY_NAME), null, null, null)
+            ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: return null
+        val images = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        return resolver.query(
+            images, arrayOf(MediaStore.Images.Media._ID),
+            "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? AND ${MediaStore.Images.Media.DISPLAY_NAME} = ?",
+            arrayOf("Pictures/FZLook%", name.substringBeforeLast('.') + ".dng"), null
+        )?.use { if (it.moveToFirst()) ContentUris.withAppendedId(images, it.getLong(0)) else null }
     }
 }
 
@@ -124,7 +136,7 @@ class GalleryActivity : AppCompatActivity() {
                     val date = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL).orEmpty()
                     listOfNotNull(
                         date.take(16).replaceFirst(":", "-").replaceFirst(":", "-").ifEmpty { null },
-                        if (seconds > 0) "1/${(1 / seconds).roundToInt()} s" else null,
+                        if (seconds > 0) Steps.shutterName((seconds * 1e9).toLong()) else null,
                         exif.getAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM)?.let { "$it mm" }
                     ).joinToString("   ")
                 }.orEmpty()
@@ -144,10 +156,10 @@ class GalleryActivity : AppCompatActivity() {
         ))
     }
 
-    /** Android asks for confirmation itself. */
+    /** Deletes the photo and its RAW file. Android asks for confirmation itself. */
     private fun delete() {
         val uri = photos.getOrNull(pager.currentItem) ?: return
-        val request = MediaStore.createDeleteRequest(contentResolver, listOf(uri))
+        val request = MediaStore.createDeleteRequest(contentResolver, listOfNotNull(uri, Photos.rawOf(this, uri)))
         confirmDelete.launch(IntentSenderRequest.Builder(request.intentSender).build())
     }
 

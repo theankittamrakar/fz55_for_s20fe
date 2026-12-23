@@ -6,7 +6,8 @@
 #include "fzengine.h"
 #include "merge.h"
 
-// params: black, white, wb[3], matrix[9], noiseS, noiseO, iso, exposure, ev, zoom, seed
+// params: black, white, wb[3], matrix[9], noiseS, noiseO, iso, exposure, ev, view, seed,
+//         target, then taste: softness, grain, colour, contrast
 extern "C" JNIEXPORT void JNICALL
 Java_com_example_fzlook_Engine_render(JNIEnv* env, jobject, jobject rawBuffer, jint width, jint height,
                                       jintArray cfa, jfloatArray params, jbyteArray out) {
@@ -20,13 +21,13 @@ Java_com_example_fzlook_Engine_render(JNIEnv* env, jobject, jobject rawBuffer, j
     raw.height = height;
     if (!raw.data || width < 16 || height < 16 ||
         env->GetDirectBufferCapacity(rawBuffer) < jlong(width) * height * 2) return fail("bad RAW buffer");
-    if (env->GetArrayLength(cfa) != 4 || env->GetArrayLength(params) != 21) return fail("bad parameters");
+    if (env->GetArrayLength(cfa) != 4 || env->GetArrayLength(params) != 26) return fail("bad parameters");
     if (env->GetArrayLength(out) != look.outWidth * look.outHeight * 2) return fail("bad output size");
 
     env->GetIntArrayRegion(cfa, 0, 4, raw.cfa);
     for (int c : raw.cfa) if (c < 0 || c > 2) return fail("bad colour filter");
-    float p[21];
-    env->GetFloatArrayRegion(params, 0, 21, p);
+    float p[26];
+    env->GetFloatArrayRegion(params, 0, 26, p);
     raw.black = p[0];
     raw.white = p[1];
     for (int i = 0; i < 3; i++) raw.wb[i] = p[2 + i];
@@ -36,8 +37,10 @@ Java_com_example_fzlook_Engine_render(JNIEnv* env, jobject, jobject rawBuffer, j
     look.iso = p[16];
     look.exposure = p[17];
     look.ev = p[18];
-    look.zoom = p[19];
+    look.view = p[19];
     look.seed = static_cast<uint32_t>(p[20]);
+    look.target = p[21];
+    fz::applyTaste(look, p[22], p[23], p[24], p[25]);
 
     jbyte* dst = env->GetByteArrayElements(out, nullptr);
     if (!dst) return;  // OutOfMemoryError is already pending

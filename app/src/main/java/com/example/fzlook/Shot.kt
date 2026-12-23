@@ -22,6 +22,7 @@ class Shot(
     val equivalentMm: Int,
     val flash: Boolean,
     val dateStamp: Boolean,
+    val aperture: Float,
     val raw: ByteBuffer // direct, native byte order, no row padding
 ) {
     fun writeTo(file: File) {
@@ -42,6 +43,7 @@ class Shot(
             out.writeInt(equivalentMm)
             out.writeBoolean(flash)
             out.writeBoolean(dateStamp)
+            out.writeFloat(aperture)
             out.flush()
             val pixels = raw.duplicate().apply { rewind() }
             while (pixels.hasRemaining()) stream.channel.write(pixels)
@@ -51,7 +53,13 @@ class Shot(
     }
 
     companion object {
-        private const val VERSION = 2
+        private const val VERSION = 3
+
+        /** Shots left over from an older app version: zoom became a share of the frame, and the look got settings. */
+        private fun upgrade(old: FloatArray): FloatArray {
+            old[19] = 26.8f / 28 / maxOf(1f, old[19])
+            return old + floatArrayOf(.18f, 1f, 1f, 1f, 1f)
+        }
 
         fun readFrom(file: File): Shot = file.inputStream().use { stream ->
             // Unbuffered on purpose: the pixels are read from the same stream afterwards.
@@ -62,7 +70,7 @@ class Shot(
             val width = input.readInt()
             val height = input.readInt()
             val cfa = IntArray(4) { input.readInt() }
-            val params = FloatArray(input.readInt()) { input.readFloat() }
+            val params = FloatArray(input.readInt()) { input.readFloat() }.let { if (version < 3) upgrade(it) else it }
             val orientation = input.readInt()
             val takenAt = input.readLong()
             val iso = input.readInt()
@@ -70,11 +78,12 @@ class Shot(
             val mm = input.readInt()
             val flash = input.readBoolean()
             val dateStamp = version >= 2 && input.readBoolean()
+            val aperture = if (version >= 3) input.readFloat() else 1.8f
             val raw = ByteBuffer.allocateDirect(width * height * 2).order(ByteOrder.nativeOrder())
             val channel = Channels.newChannel(stream)
             while (raw.hasRemaining()) if (channel.read(raw) < 0) throw IOException("photo data is cut short")
             raw.rewind()
-            Shot(name, width, height, cfa, params, orientation, takenAt, iso, exposure, mm, flash, dateStamp, raw)
+            Shot(name, width, height, cfa, params, orientation, takenAt, iso, exposure, mm, flash, dateStamp, aperture, raw)
         }
     }
 }

@@ -7,7 +7,10 @@ and does all the processing itself: lens softness, light noise, colour and contr
 - **Photos** go to `Pictures/FZLook`. With RAW saving on, each also saves one DNG of about 24 MB.
 - **Auto** has a brightness dial in tenths of a stop.
 - **Pro** has ISO 50-3200, shutter 1/12000 to 30 s, brightness, focus and white balance (2300-10000 K). Each can be fixed
-  or left on AUTO, in any mix. Tap the dial to go back to AUTO. With ISO and shutter both fixed, EV becomes a light meter.
+  or left on AUTO, in any mix. Dials start from the phone's own choice; tap one to go back to AUTO. With ISO and shutter both fixed, EV becomes a light meter.
+- **Look** (bottom right): six ready-made looks, or set softness, grain, colour and contrast from 0 to 200. 100 is the
+  FZ55 as measured. Your own mix is kept as "Mine".
+- **Lenses:** 14 is the ultrawide (fixed focus). The telephoto button only appears if the phone lets the app open that lens.
 - **Shutters slower than 1/7 s** add up many frames, because the sensor cannot expose longer. Use a tripod. No RAW copy.
 - **Volume keys** take a photo. Tap to focus, pinch to zoom.
 - **Flash photos** are a single frame, because the flash fires once.

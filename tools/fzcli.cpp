@@ -47,8 +47,10 @@ int main(int argc, char** argv) {
         r.noiseS /= m.frames; r.noiseO /= m.frames;
     }
     r.data = data.data();
+    float mySoftness = 1, myGrain = 1, myColour = 1, myContrast = 1;
     std::map<std::string, float*> knobs = {
-        {"iso", &L.iso}, {"ev", &L.ev}, {"target", &L.target}, {"local", &L.localTone}, {"contrast", &L.contrast}, {"maxBlack", &L.maxBlack}, {"zoom", &L.zoom}, {"exposure", &L.exposure}, {"fov", &L.fovScale}, {"blurCentre", &L.lensBlurCentre},
+        {"mySoftness", &mySoftness}, {"myGrain", &myGrain}, {"myColour", &myColour}, {"myContrast", &myContrast},
+        {"iso", &L.iso}, {"ev", &L.ev}, {"target", &L.target}, {"local", &L.localTone}, {"contrast", &L.contrast}, {"maxBlack", &L.maxBlack}, {"exposure", &L.exposure}, {"view", &L.view}, {"blurCentre", &L.lensBlurCentre},
         {"blurCorner", &L.lensBlurCorner}, {"fringe", &L.fringe}, {"falloff", &L.falloff},
         {"shot", &L.shotNoise100}, {"read", &L.readNoise100}, {"nr", &L.nrStrength}, {"leak", &L.nrLeak},
         {"isopow", &L.nrIsoPower}, {"specks", &L.speckPartners}, {"softness", &L.softness}, {"sharpen", &L.sharpen}, {"saturation", &L.saturation}, {"shadowCb", &L.shadowCb}, {"shadowCr", &L.shadowCr}};
@@ -58,6 +60,7 @@ int main(int argc, char** argv) {
         if (k == knobs.end()) { std::cerr << "unknown setting " << argv[i] << "\n"; return 2; }
         *k->second = std::strtof(eq + 1, nullptr);
     }
+    fz::applyTaste(L, mySoftness, myGrain, myColour, myContrast);
     const size_t n = size_t(L.outWidth) * L.outHeight;
     std::vector<uint8_t> yuv(n * 2), out(n * 3);
     fz::render(r, L, yuv.data());

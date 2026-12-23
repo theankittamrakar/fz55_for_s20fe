@@ -50,9 +50,15 @@ class PhotoQueue private constructor(context: Context) {
 
     init {
         folder.listFiles().orEmpty().filter { it.name.endsWith(".part") }.forEach { it.delete() }
-        folder.listFiles().orEmpty().sortedBy { it.name }.forEach { file ->
-            if (file.name.endsWith(GAVE_UP)) Log.w(TAG, "Not retrying ${file.name}") else enqueue(file)
-        }
+        folder.listFiles().orEmpty().filterNot { it.name.endsWith(GAVE_UP) }.sortedBy { it.name }.forEach(::enqueue)
+    }
+
+    /** Photos that failed every time. Their data stays until they work or the app is removed. */
+    fun failed(): List<File> = folder.listFiles().orEmpty().filter { it.name.endsWith(GAVE_UP) }
+
+    fun retryFailed() = failed().forEach { file ->
+        val fresh = File(file.path.substringBefore(".shot") + ".shot")
+        if (file.renameTo(fresh)) enqueue(fresh)
     }
 
     fun fileFor(name: String) = File(folder, "$name.shot")
@@ -65,11 +71,11 @@ class PhotoQueue private constructor(context: Context) {
     }
 
     private fun process(original: File) {
-        // The name counts attempts, so a photo that kills the app cannot do so forever.
-        val next = when {
-            original.name.endsWith(RETRY) -> File(original.path.removeSuffix(RETRY) + GAVE_UP)
-            else -> File(original.path + RETRY)
-        }
+        // The name counts attempts, so a photo that crashes the app cannot do so forever. Android
+        // closing the app halfway counts too, hence several tries.
+        val base = original.path.substringBefore(".shot") + ".shot"
+        val tries = original.path.substringAfter(RETRY, "0").toIntOrNull() ?: 1 // ".retry" from older versions
+        val next = File(if (tries + 1 >= MAX_TRIES) base + GAVE_UP else "$base$RETRY${tries + 1}")
         val file = if (original.renameTo(next)) next else original
         val started = System.currentTimeMillis()
         try {
@@ -149,7 +155,7 @@ class PhotoQueue private constructor(context: Context) {
             setAttribute(ExifInterface.TAG_SOFTWARE, "FZ Look")
             setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, shot.phoneIso.toString())
             setAttribute(ExifInterface.TAG_EXPOSURE_TIME, (shot.exposureNs / 1e9).toString())
-            setAttribute(ExifInterface.TAG_F_NUMBER, "1.8")
+            setAttribute(ExifInterface.TAG_F_NUMBER, shot.aperture.toString())
             setAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, shot.equivalentMm.toString())
             setAttribute(ExifInterface.TAG_FLASH, if (shot.flash) "1" else "0")
             saveAttributes()
@@ -162,6 +168,7 @@ class PhotoQueue private constructor(context: Context) {
     companion object {
         private const val TAG = "PhotoQueue"
         private const val RETRY = ".retry"
+        private const val MAX_TRIES = 6
         private const val GAVE_UP = ".failed"
         private const val QUALITY = 93 // close to the average compression of the FZ55 samples
 

@@ -102,9 +102,11 @@
                     android:background="@drawable/chip_zoom"
                     android:orientation="horizontal">
 
+                    <TextView android:id="@+id/zoomWide" style="@style/ZoomChip" android:contentDescription="Ultrawide, 14 millimetres" android:text="14" android:visibility="gone" />
                     <TextView android:id="@+id/zoom28" style="@style/ZoomChip" android:contentDescription="28 millimetres" android:text="28" />
                     <TextView android:id="@+id/zoom42" style="@style/ZoomChip" android:contentDescription="42 millimetres" android:text="42" />
                     <TextView android:id="@+id/zoom56" style="@style/ZoomChip" android:contentDescription="56 millimetres" android:text="56" />
+                    <TextView android:id="@+id/zoomTele" style="@style/ZoomChip" android:visibility="gone" />
                 </LinearLayout>
 
                 <TextView
@@ -135,6 +137,21 @@
             <TextView android:id="@+id/proWb" style="@style/ProChip" />
         </LinearLayout>
 
+        <LinearLayout
+            android:id="@+id/lookRow"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:orientation="horizontal"
+            android:paddingHorizontal="8dp"
+            android:visibility="gone">
+
+            <TextView android:id="@+id/lookPreset" style="@style/ProChip" />
+            <TextView android:id="@+id/lookSoft" style="@style/ProChip" />
+            <TextView android:id="@+id/lookGrain" style="@style/ProChip" />
+            <TextView android:id="@+id/lookColour" style="@style/ProChip" />
+            <TextView android:id="@+id/lookContrast" style="@style/ProChip" />
+        </LinearLayout>
+
         <com.example.fzlook.DialView
             android:id="@+id/dial"
             android:layout_width="match_parent"
@@ -161,6 +178,18 @@
                 android:layout_height="80dp"
                 android:layout_gravity="center"
                 android:contentDescription="Take photo" />
+
+            <TextView
+                android:id="@+id/look"
+                android:layout_width="72dp"
+                android:layout_height="56dp"
+                android:layout_gravity="center_vertical|end"
+                android:layout_marginEnd="-8dp"
+                android:background="@drawable/chip_zoom"
+                android:gravity="center"
+                android:textColor="@color/text"
+                android:textSize="14sp"
+                android:textStyle="bold" />
         </FrameLayout>
 
         <LinearLayout
@@ -205,5 +234,19 @@
             android:background="?attr/selectableItemBackground"
             android:gravity="center_vertical"
             android:text="Check phone cameras" />
+        <TextView
+            android:id="@+id/optRetry"
+            style="@style/Setting"
+            android:background="?attr/selectableItemBackground"
+            android:gravity="center_vertical"
+            android:textColor="@color/accent"
+            android:visibility="gone" />
+        <TextView
+            android:id="@+id/version"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingVertical="8dp"
+            android:textColor="@color/dim"
+            android:textSize="12sp" />
     </LinearLayout>
 </FrameLayout>

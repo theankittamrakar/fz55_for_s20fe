@@ -3,7 +3,6 @@ package com.example.fzlook
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.ImageFormat
-import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -38,8 +37,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
-import kotlin.math.abs
-import kotlin.math.pow
+import kotlin.math.log2
 import kotlin.math.roundToInt
 
 enum class Flash { OFF, AUTO, ON }
@@ -56,7 +54,15 @@ data class Pro(
     val fullyManual get() = iso != null && exposureNs != null
 }
 
+/** How strongly each part of the look applies, in percent. 100 is the FZ55 as measured. */
+data class Taste(val softness: Int = 100, val grain: Int = 100, val colour: Int = 100, val contrast: Int = 100)
+
+/** What the camera is doing right now. [missing] is how many stops the preview falls short of a long exposure. */
+class Reading(val iso: Int, val exposureNs: Long, val missing: Float, val focus: Float, val kelvin: Int)
+
 data class CameraSettings(
+    val lens: Lens? = null, // null is the main lens
+    val taste: Taste = Taste(),
     val flash: Flash = Flash.OFF,
     val pro: Pro? = null,
     val ev: Float = 0f,
@@ -69,12 +75,12 @@ data class CameraSettings(
 }
 
 /**
- * Runs the main camera: live preview plus RAW stills. Camera state is only touched on
+ * Runs one lens at a time: live preview plus RAW stills. Camera state is only touched on
  * [handler]; [Events] arrive on the main thread.
  */
 class CameraController(private val context: Context, private val events: Events) {
     interface Events {
-        fun onExposure(iso: Int, exposureNs: Long)
+        fun onExposure(now: Reading)
         fun onFocus(success: Boolean)
         fun onCaptured()
         fun onBusy(busy: Boolean)
@@ -84,7 +90,12 @@ class CameraController(private val context: Context, private val events: Events)
     }
 
     /** What was asked for when the shutter was pressed, and the frames that have arrived. */
-    private class Order(val settings: CameraSettings, val rotation: Int, val takenAt: Long) {
+    private class Order(
+        val settings: CameraSettings, val lens: Lens, val rotation: Int, val takenAt: Long,
+        val stops: Float? // how bright the preview was, so the photo can match it
+    ) {
+        var progressAt = 0L
+
         var expected = 0
         var lost = 0
         var meteredIso = 0
@@ -100,21 +111,8 @@ class CameraController(private val context: Context, private val events: Events)
     }
 
     private val manager = context.getSystemService(CameraManager::class.java)
-    private val id = manager.cameraIdList.first {
-        manager.getCameraCharacteristics(it)[CameraCharacteristics.LENS_FACING] == CameraMetadata.LENS_FACING_BACK
-    }
-    private val chars = manager.getCameraCharacteristics(id)
-    private val active: Rect = chars[CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE]!!
-    private val sensorRotation = chars[CameraCharacteristics.SENSOR_ORIENTATION] ?: 90
-    private val rawSize = chars[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP]!!
-        .getOutputSizes(ImageFormat.RAW_SENSOR).maxByOrNull { it.width * it.height }!!
-    private val isoRange = chars[CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE]!!
-    private val timeRange = chars[CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE]!!
-    val closestFocus: Float = chars[CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE] ?: 0f
-    private val color1 = chars[CameraCharacteristics.SENSOR_COLOR_TRANSFORM1]!!.toArray()
-    private val color2 = chars[CameraCharacteristics.SENSOR_COLOR_TRANSFORM2]!!.toArray()
-    private val forward1 = chars[CameraCharacteristics.SENSOR_FORWARD_MATRIX1]!!.toArray()
-    private val forward2 = chars[CameraCharacteristics.SENSOR_FORWARD_MATRIX2]!!.toArray()
+    val lenses = Lenses.find(manager)
+    private var lens = lenses.main // the one that is open
 
     private val thread = HandlerThread("camera").apply { start() }
     private val handler = Handler(thread.looper)
@@ -138,8 +136,7 @@ class CameraController(private val context: Context, private val events: Events)
     private var waitingPress: Order? = null // pressed again while busy
     private var lastIso = 0
     private var lastNs = 0L
-    private var autoIso = 100 // the automatic half when Pro mode fixes the other
-    private var autoNs = 10_000_000L
+    private var autoLight = 1e9 // ISO x ns, for the automatic half when Pro mode fixes the other
     private var frame = 0
     private var precapture: Precapture? = null
 
@@ -161,30 +158,44 @@ class CameraController(private val context: Context, private val events: Events)
         handler.postDelayed({ saver.shutdown(); thread.quitSafely() }, 2500)
     }
 
+    private fun wantedLens() = settings.lens ?: lenses.main
+
     fun update(new: CameraSettings) = handler.post {
         val before = settings
         settings = new
+        if (wantedLens() !== lens) {
+            closeWhenIdle(Long.MAX_VALUE) // photos on their way finish first, then the other lens opens
+            return@post
+        }
         // Keep the brightness when a half switches to automatic, instead of jumping.
-        if (new.ownExposure && lastIso > 0 && lastNs > 0 && new.pro != before.pro) {
-            val light = if (before.ownExposure) effectiveIso(before).toDouble() * effectiveNs(before) else lastIso.toDouble() * lastNs
-            if (new.pro?.iso == null) autoIso = (light / effectiveNs(new)).roundToInt().coerceIn(isoRange.lower, isoRange.upper)
-            if (new.pro?.exposureNs == null) autoNs = (light / effectiveIso(new)).toLong().coerceIn(timeRange.lower, SLOWEST_AUTO)
+        if (new.ownExposure && new.pro != before.pro && lastIso > 0) {
+            setAutoLight(if (before.ownExposure) lightOf(before) else lastIso.toDouble() * lastNs)
         }
         startPreview()
     }
 
-    private fun effectiveIso(s: CameraSettings) = s.pro?.iso ?: autoIso
-    private fun effectiveNs(s: CameraSettings) = s.pro?.exposureNs ?: autoNs
+    private fun effectiveIso(s: CameraSettings): Int = lens.isoRange.clamp(
+        s.pro?.iso ?: (autoLight / (s.pro?.exposureNs ?: 10_000_000L)).roundToInt()
+    )
+
+    private fun effectiveNs(s: CameraSettings): Long = s.pro?.exposureNs?.coerceAtLeast(lens.timeRange.lower)
+        ?: (autoLight / effectiveIso(s)).toLong().coerceIn(lens.timeRange.lower, minOf(SLOWEST_AUTO, lens.timeRange.upper))
+
+    private fun lightOf(s: CameraSettings) = effectiveIso(s).toDouble() * effectiveNs(s)
+
+    /** Stays within what the lens can do, or it would take ages to come back from the limit. */
+    private fun setAutoLight(light: Double) {
+        autoLight = light
+        autoLight = lightOf(settings)
+    }
 
     /** [stops] is how far the preview is from an average brightness. Drives the automatic half. */
     fun meter(stops: Float) = handler.post {
         val pro = settings.pro ?: return@post
-        if (!pro.ownExposure || pro.fullyManual || current != null) return@post
-        val off = stops - settings.ev
-        if (abs(off) < .1f) return@post
-        val by = 2.0.pow(-off.coerceIn(-3f, 3f) * .5)
-        if (pro.iso == null) autoIso = (autoIso * by).roundToInt().coerceIn(isoRange.lower, isoRange.upper)
-        else autoNs = (autoNs * by).toLong().coerceIn(timeRange.lower, SLOWEST_AUTO)
+        if (!pro.ownExposure || pro.fullyManual || current != null || lastIso == 0) return@post
+        val next = ColorMath.nextLight(autoLight, lastIso.toDouble() * lastNs, stops, settings.ev)
+        if (next == autoLight) return@post
+        setAutoLight(next)
         startPreview()
     }
 
@@ -196,9 +207,9 @@ class CameraController(private val context: Context, private val events: Events)
         }
     }
 
-    fun takePhoto(rotation: Int) = handler.post {
-        if (session == null) return@post
-        val order = Order(settings, rotation, System.currentTimeMillis())
+    fun takePhoto(rotation: Int, stops: Float?) = handler.post {
+        if (session == null || wantedLens() !== lens) return@post
+        val order = Order(settings, lens, rotation, System.currentTimeMillis(), stops)
         // One burst fills the camera's memory. A second press waits its turn.
         if (busy()) waitingPress = order else begin(order)
     }
@@ -226,27 +237,29 @@ class CameraController(private val context: Context, private val events: Events)
 
     /** [x] and [y] are 0..1 across the upright preview. */
     fun focusAt(x: Float, y: Float) = handler.post {
-        if (settings.pro?.focus != null) return@post // focus is set by hand
         // Undo the sensor's 90 degree mounting. Zoom is already handled by CONTROL_ZOOM_RATIO.
-        val (sx, sy) = when (sensorRotation) {
+        val (sx, sy) = when (lens.sensorRotation) {
             90 -> y to 1 - x
             270 -> 1 - y to x
             180 -> 1 - x to 1 - y
             else -> x to y
         }
+        val active = lens.active
         val half = active.width() / 16
         val cx = (sx * active.width()).toInt().coerceIn(half, active.width() - half)
         val cy = (sy * active.height()).toInt().coerceIn(half, active.height() - half)
         focusRegion = MeteringRectangle(cx - half, cy - half, half * 2, half * 2, MeteringRectangle.METERING_WEIGHT_MAX)
-        awaitingFocus = true
         startPreview()
-        guarded {
-            session?.capture(previewRequest().apply {
-                set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
-            }.build(), previewCallback, handler)
-        }
+        if (lens.focuses && settings.pro?.focus == null) {
+            awaitingFocus = true
+            guarded {
+                session?.capture(previewRequest().apply {
+                    set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                }.build(), previewCallback, handler)
+            }
+        } else main.post { events.onFocus(true) } // only the brightness follows the tap
         handler.removeCallbacks(releaseFocus)
-        handler.postDelayed(releaseFocus, 5000)
+        handler.postDelayed(releaseFocus, 15_000)
     }
 
     private val releaseFocus = Runnable {
@@ -264,12 +277,13 @@ class CameraController(private val context: Context, private val events: Events)
     private fun openIfPossible() {
         if (wanted == null || opening || device != null) return
         opening = true
+        lens = wantedLens()
         try {
-            manager.openCamera(id, executor, object : CameraDevice.StateCallback() {
+            manager.openCamera(lens.id, executor, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
                     opening = false
                     device = camera
-                    if (wanted == null) shut() else startSession(camera)
+                    if (wanted == null || wantedLens() !== lens) shut() else startSession(camera)
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
@@ -294,14 +308,15 @@ class CameraController(private val context: Context, private val events: Events)
 
     private fun startSession(camera: CameraDevice) = guarded {
         val texture = wanted ?: return@guarded
-        texture.setDefaultBufferSize(PREVIEW_WIDTH, PREVIEW_HEIGHT)
+        texture.setDefaultBufferSize(lens.previewSize.width, lens.previewSize.height)
         val preview = Surface(texture).also { previewSurface = it }
-        val raw = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, MAX_FRAMES + 1)
+        val raw = ImageReader.newInstance(lens.rawSize.width, lens.rawSize.height, ImageFormat.RAW_SENSOR, MAX_FRAMES + 1)
         reader = raw
         raw.setOnImageAvailableListener({ source ->
             guarded { // throws if every buffer is still in use
-                val image = source.acquireNextImage()
-                if (image != null) {
+                // Take all that are waiting: after a hiccup there can be more than one.
+                while (true) {
+                    val image = source.acquireNextImage() ?: break
                     images[image.timestamp] = image
                     pair(image.timestamp)
                 }
@@ -326,7 +341,7 @@ class CameraController(private val context: Context, private val events: Events)
     }
 
     private fun closeWhenIdle(deadline: Long) {
-        if (wanted != null) return // reopened in the meantime
+        if (device == null || (wanted != null && wantedLens() === lens)) return // nothing to do any more
         if ((current != null || precapture != null || waitingPress != null) && SystemClock.uptimeMillis() < deadline) {
             handler.postDelayed({ closeWhenIdle(deadline) }, 50)
         } else {
@@ -372,20 +387,17 @@ class CameraController(private val context: Context, private val events: Events)
         device!!.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
             addTarget(previewSurface!!)
             applySettings(this, settings, still = false)
-            val zoom = chars[CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE]!!
+            val zoom = lens.chars[CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE]!!
             if (settings.ownExposure) {
-                // Slow shutters would make the preview crawl, so show the same light at a higher ISO.
-                val light = effectiveIso(settings).toDouble() * effectiveNs(settings)
-                var time = minOf(effectiveNs(settings), 1_000_000_000L / 15)
-                if (light / time > isoRange.upper) time = minOf((light / isoRange.upper).toLong(), 100_000_000L)
-                set(CaptureRequest.SENSOR_EXPOSURE_TIME, timeRange.clamp(time))
-                set(CaptureRequest.SENSOR_SENSITIVITY, isoRange.clamp((light / time).toInt()))
+                val (iso, time) = ColorMath.previewExposure(effectiveIso(settings), effectiveNs(settings), lens.isoRange.upper)
+                set(CaptureRequest.SENSOR_EXPOSURE_TIME, lens.timeRange.clamp(time))
+                set(CaptureRequest.SENSOR_SENSITIVITY, lens.isoRange.clamp(iso))
             }
-            set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom.clamp(settings.zoom * FZ_WIDE_MM / PHONE_WIDE_MM))
+            set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom.clamp(1 / lens.viewAt(settings.zoom)))
         }
 
     private fun startPreview() {
-        if (session == null) return
+        if (session == null || wantedLens() !== lens) return
         guarded { session?.setRepeatingRequest(previewRequest().build(), previewCallback, handler) }
     }
 
@@ -393,7 +405,9 @@ class CameraController(private val context: Context, private val events: Events)
         val region = focusRegion
         val focus = s.pro?.focus
         if (region != null) b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
-        if (focus != null) {
+        if (!lens.focuses) {
+            b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+        } else if (focus != null) {
             b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
             b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
         } else if (region == null) {
@@ -403,10 +417,10 @@ class CameraController(private val context: Context, private val events: Events)
             b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
         }
         s.pro?.kelvin?.let { kelvin ->
-            val neutral = ColorMath.neutralFor(kelvin, color1, color2)
+            val neutral = ColorMath.neutralFor(kelvin, lens.color1, lens.color2)
             val gains = doubleArrayOf(1 / neutral[0], 1.0, 1 / neutral[2])
             val least = gains.min() // the camera wants every gain to be at least 1
-            val matrix = ColorMath.cameraToSrgb(neutral, color1, color2, forward1, forward2)
+            val matrix = ColorMath.cameraToSrgb(neutral, lens.color1, lens.color2, lens.forward1, lens.forward2)
             b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_OFF)
             b.set(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
             val (red, green, blue) = gains.map { (it / least).toFloat() }
@@ -416,8 +430,8 @@ class CameraController(private val context: Context, private val events: Events)
         }
         if (s.ownExposure) {
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
-            b.set(CaptureRequest.SENSOR_SENSITIVITY, isoRange.clamp(effectiveIso(s)))
-            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, timeRange.clamp(effectiveNs(s)))
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, effectiveIso(s))
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, lens.timeRange.clamp(effectiveNs(s)))
             if (still && s.flash == Flash.ON) b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_SINGLE)
         } else {
             b.set(
@@ -427,8 +441,8 @@ class CameraController(private val context: Context, private val events: Events)
                     Flash.ON -> CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH
                 }
             )
-            val step = chars[CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP]!!.toFloat()
-            val range = chars[CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE]!!
+            val step = lens.chars[CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP]!!.toFloat()
+            val range = lens.chars[CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE]!!
             b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, range.clamp((s.ev / step).roundToInt()))
         }
     }
@@ -462,11 +476,19 @@ class CameraController(private val context: Context, private val events: Events)
                 lastIso = iso
                 lastNs = time
             }
-            if (++frame % 10 == 0) {
+            if (++frame % 6 == 0) {
                 val own = settings.ownExposure
-                val shownIso = if (own) effectiveIso(settings) else iso
-                val shownNs = if (own) effectiveNs(settings) else time
-                main.post { events.onExposure(shownIso, shownNs) }
+                val seen = iso.toDouble() * time
+                val neutral = result[CaptureResult.SENSOR_NEUTRAL_COLOR_POINT]
+                val now = Reading(
+                    if (own) effectiveIso(settings) else iso, if (own) effectiveNs(settings) else time,
+                    if (own) log2(lightOf(settings) / seen).toFloat() else 0f,
+                    result[CaptureResult.LENS_FOCUS_DISTANCE] ?: 0f,
+                    if (neutral == null) 5500 else ColorMath.kelvinFor(
+                        neutral[0].toDouble() / neutral[2].toDouble(), lens.color1, lens.color2
+                    )
+                )
+                main.post { events.onExposure(now) }
             }
         }
     }
@@ -485,17 +507,23 @@ class CameraController(private val context: Context, private val events: Events)
             applySettings(this, order.settings, still = true)
             setTag(order)
         }
-        if (flash) order.exposureNs = minOf(order.exposureNs, timeRange.upper) // one frame only
+        if (flash && own) { // the automatic half was set for the room without a flash
+            val pro = order.settings.pro!!
+            val iso = pro.iso ?: minOf(effectiveIso(order.settings), 400)
+            order.exposureNs = lens.timeRange.clamp(pro.exposureNs ?: minOf(order.exposureNs, 1_000_000_000L / 30))
+            request.set(CaptureRequest.SENSOR_SENSITIVITY, lens.isoRange.clamp(iso))
+            request.set(CaptureRequest.SENSOR_EXPOSURE_TIME, order.exposureNs)
+        }
         // The flash fires once, so a flash photo is a single frame.
         var count = if (flash || !metered) 1 else 6
         if (own && !flash) {
-            val (parts, each) = ColorMath.splitExposure(order.exposureNs, timeRange.upper)
+            val (parts, each) = ColorMath.splitExposure(order.exposureNs, lens.timeRange.upper)
             order.long = parts > 1
-            request.set(CaptureRequest.SENSOR_EXPOSURE_TIME, timeRange.clamp(each))
+            request.set(CaptureRequest.SENSOR_EXPOSURE_TIME, lens.timeRange.clamp(each))
             count = if (order.long) parts else if (order.exposureNs > 1_000_000_000L / 15) 4 else 6
         }
         if (!flash && metered && !own) {
-            val plan = ColorMath.planBurst(lastIso, lastNs, isoRange.lower, isoRange.upper, timeRange.lower)
+            val plan = ColorMath.planBurst(lastIso, lastNs, lens.isoRange.lower, lens.isoRange.upper, lens.timeRange.lower)
             request.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
             request.set(CaptureRequest.SENSOR_SENSITIVITY, plan.iso)
             request.set(CaptureRequest.SENSOR_EXPOSURE_TIME, plan.exposureNs)
@@ -511,7 +539,24 @@ class CameraController(private val context: Context, private val events: Events)
             finished()
             throw e
         }
+        order.progressAt = SystemClock.uptimeMillis()
+        handler.postDelayed({ watch(order) }, 1000)
         main.post { events.onCaptured() }
+    }
+
+    /** A frame can go missing without a word. Then go on with the ones that came, or the shutter would hang. */
+    private fun watch(order: Order) {
+        if (order !== current) return
+        if (SystemClock.uptimeMillis() - order.progressAt < 5000) {
+            handler.postDelayed({ watch(order) }, 1000)
+            return
+        }
+        Log.w(TAG, "gave up waiting for frames")
+        images.values.forEach { it.close() }
+        images.clear()
+        results.clear()
+        order.expected = 0
+        saveIfComplete(order)
     }
 
     private val stillCallback = object : CameraCaptureSession.CaptureCallback() {
@@ -541,6 +586,7 @@ class CameraController(private val context: Context, private val events: Events)
         val result = results.remove(timestamp)!!
         val order = result.request.tag as Order
         if (order !== current) return image.close()
+        order.progressAt = SystemClock.uptimeMillis()
         order.frames += image to result
         if (order.long) add(order, image, result)
         saveIfComplete(order)
@@ -607,7 +653,7 @@ class CameraController(private val context: Context, private val events: Events)
         val queue = PhotoQueue.get(context)
         if (order.long) return saveLong(order, name, queue)
         val (first, firstResult) = order.frames[0]
-        val levels = levels(firstResult)
+        val levels = levels(order.lens, firstResult)
         var reference = 0
         val shot = if (order.frames.size == 1) {
             describe(name, first.width, first.height, firstResult, order, levels, copyPixels(first))
@@ -639,8 +685,8 @@ class CameraController(private val context: Context, private val events: Events)
         if (order.settings.keepDng) {
             try {
                 PhotoQueue.publish(context.contentResolver, "$name.dng", "image/x-adobe-dng", order.takenAt) { out ->
-                    DngCreator(chars, result).use {
-                        it.setOrientation(exifOrientation(order.rotation))
+                    DngCreator(order.lens.chars, result).use {
+                        it.setOrientation(exifOrientation(order))
                         it.writeImage(out, image)
                     }
                 }
@@ -658,10 +704,10 @@ class CameraController(private val context: Context, private val events: Events)
         Engine.average(sum, order.width, order.height, order.summed, out)
         order.sum = null
         val result = order.frames[0].second
-        val each = result[CaptureResult.SENSOR_EXPOSURE_TIME] ?: timeRange.upper
+        val each = result[CaptureResult.SENSOR_EXPOSURE_TIME] ?: order.lens.timeRange.upper
         order.exposureNs = each * order.summed // shorter than asked if it was ended early
         order.meteredNs = order.exposureNs
-        val one = levels(result)
+        val one = levels(order.lens, result)
         val averaged = Levels(
             one.black * Engine.LONG_SCALE, one.white * Engine.LONG_SCALE,
             one.noiseS / order.summed, one.noiseO / order.summed
@@ -673,12 +719,12 @@ class CameraController(private val context: Context, private val events: Events)
 
     private class Levels(val black: Float, val white: Float, val noiseS: Float, val noiseO: Float)
 
-    private fun levels(result: TotalCaptureResult): Levels {
+    private fun levels(lens: Lens, result: TotalCaptureResult): Levels {
         val noise = result[CaptureResult.SENSOR_NOISE_PROFILE]?.firstOrNull()
         return Levels(
             result[CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL]?.average()?.toFloat()
-                ?: chars[CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN]!!.getOffsetForIndex(0, 0).toFloat(),
-            (chars[CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL] ?: 1023).toFloat(),
+                ?: lens.chars[CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN]!!.getOffsetForIndex(0, 0).toFloat(),
+            (lens.chars[CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL] ?: 1023).toFloat(),
             noise?.first?.toFloat() ?: 0f, noise?.second?.toFloat() ?: 0f
         )
     }
@@ -687,34 +733,39 @@ class CameraController(private val context: Context, private val events: Events)
         name: String, width: Int, height: Int, result: TotalCaptureResult, order: Order, levels: Levels, raw: ByteBuffer
     ): Shot {
         val s = order.settings
+        val lens = order.lens
         val iso = result[CaptureResult.SENSOR_SENSITIVITY] ?: 100
         val time = result[CaptureResult.SENSOR_EXPOSURE_TIME] ?: 0L
         val flash = result[CaptureResult.FLASH_STATE] == CameraMetadata.FLASH_STATE_FIRED
-        val neutral = s.pro?.kelvin?.let { ColorMath.neutralFor(it, color1, color2) }
+        val neutral = s.pro?.kelvin?.let { ColorMath.neutralFor(it, lens.color1, lens.color2) }
             ?: result[CaptureResult.SENSOR_NEUTRAL_COLOR_POINT]!!.map { it.toDouble() }.toDoubleArray()
         val matrix = ColorMath.cameraToSrgb(
-            neutral,
-            color1, color2, forward1, forward2
+            neutral, lens.color1, lens.color2, lens.forward1, lens.forward2
         )
         // Burst frames are darker on purpose, so the look follows what the phone metered.
         val lookIso = if (flash || order.meteredIso == 0) {
-            ColorMath.virtualIso(iso, time / 1e9, flash)
+            ColorMath.virtualIso(iso, time / 1e9, flash, lens.aperture)
         } else {
             // A long exposure does not need a high ISO, so it should not look as if it had one.
-            ColorMath.virtualIso(order.meteredIso, minOf(order.meteredNs / 1e9, 1 / 34.0), false)
+            ColorMath.virtualIso(order.meteredIso, minOf(order.meteredNs / 1e9, 1 / 34.0), false, lens.aperture)
         }
         // Fully manual keeps the brightness the settings imply: a long exposure is an average,
-        // so it is multiplied back up. Otherwise (0) the engine chooses.
-        val exposure = if (s.pro?.fullyManual == true) MANUAL_GAIN * (order.exposureNs.toDouble() / time).toFloat() else 0f
+        // so it is multiplied back up. Otherwise (0) the engine aims for the preview's brightness,
+        // which already includes a tap on the subject and the brightness dial.
+        val manual = s.pro?.fullyManual == true
+        val stops = if (flash || manual) null else order.stops
+        val exposure = if (manual) MANUAL_GAIN * (order.exposureNs.toDouble() / time).toFloat() else 0f
         val params = floatArrayOf(
             levels.black, levels.white,
             (neutral[1] / neutral[0]).toFloat(), 1f, (neutral[1] / neutral[2]).toFloat(),
             *matrix,
             levels.noiseS, levels.noiseO,
-            lookIso, exposure, if (s.pro?.fullyManual == true) 0f else s.ev, s.zoom,
-            (order.takenAt % 1_000_000).toFloat()
+            lookIso, exposure, if (manual || stops != null) 0f else s.ev, lens.viewAt(s.zoom),
+            (order.takenAt % 1_000_000).toFloat(),
+            ColorMath.targetFor(stops ?: 0f),
+            s.taste.softness / 100f, s.taste.grain / 100f, s.taste.colour / 100f, s.taste.contrast / 100f
         )
-        val cfa = when (chars[CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT]) {
+        val cfa = when (lens.chars[CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT]) {
             CameraMetadata.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB -> intArrayOf(0, 1, 1, 2)
             CameraMetadata.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG -> intArrayOf(1, 0, 2, 1)
             CameraMetadata.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GBRG -> intArrayOf(1, 2, 0, 1)
@@ -722,8 +773,8 @@ class CameraController(private val context: Context, private val events: Events)
             else -> throw IllegalStateException("unsupported sensor layout")
         }
         return Shot(
-            name, width, height, cfa, params, exifOrientation(order.rotation), order.takenAt,
-            iso, if (order.long) order.exposureNs else time, (FZ_WIDE_MM * s.zoom).roundToInt(), flash, s.dateStamp, raw
+            name, width, height, cfa, params, exifOrientation(order), order.takenAt,
+            iso, if (order.long) order.exposureNs else time, (FZ_WIDE_MM * s.zoom).roundToInt(), flash, s.dateStamp, lens.aperture, raw
         )
     }
 
@@ -742,15 +793,12 @@ class CameraController(private val context: Context, private val events: Events)
         return out
     }
 
-    private fun exifOrientation(deviceRotation: Int) = when ((sensorRotation + deviceRotation) % 360) {
+    private fun exifOrientation(order: Order) = when ((order.lens.sensorRotation + order.rotation) % 360) {
         90 -> ExifInterface.ORIENTATION_ROTATE_90
         180 -> ExifInterface.ORIENTATION_ROTATE_180
         270 -> ExifInterface.ORIENTATION_ROTATE_270
         else -> ExifInterface.ORIENTATION_NORMAL
     }
-
-    private fun ColorSpaceTransform.toArray() =
-        DoubleArray(9) { getElement(it % 3, it / 3).toDouble() } // (column, row)
 
     private fun report(message: String) {
         main.post { events.onError(message) }
@@ -797,14 +845,11 @@ class CameraController(private val context: Context, private val events: Events)
 
         private const val TAG = "CameraController"
         private const val MAX_FRAMES = 8
-        private const val PREVIEW_WIDTH = 1440
-        private const val PREVIEW_HEIGHT = 1080
         private const val FZ_WIDE_MM = 28f
-        private const val PHONE_WIDE_MM = 26.8f
 
         private const val SLOWEST_AUTO = 1_000_000_000L / 8
 
-        // Brightens RAW as much as this phone's own metering expects (3.27 on a test shot).
-        private const val MANUAL_GAIN = 3.2f
+        // Makes manual photos as bright as the phone's own JPEG of the same exposure, from two test shots.
+        private const val MANUAL_GAIN = .9f
     }
 }

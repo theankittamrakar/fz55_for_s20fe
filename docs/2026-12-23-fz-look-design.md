@@ -109,9 +109,16 @@ The live preview uses Android's RuntimeShader instead of OpenGL, and Android's o
 ## Version 3.1: Pro controls
 - The old manual mode used an imaginary FZ55 ISO scale with six stops. Pro uses the phone's real values in third stops, and every dial mark is a setting.
 - With only one of ISO and shutter fixed, the app meters the preview (24x32 pixels, 5 times a second) and drives the other.
-- `MANUAL_GAIN` went from 1.4 to 3.2: the phone's own metering on a test DNG implies 3.27, so manual photos had been over a stop too dark.
 - White balance uses the black-body curve and the phone's own colour matrices, for both preview and photo.
 - Long exposures sum up to 205 frames unaligned. Untested on the phone: gaps between frames, and black level errors at high gain.
+
+## Version 3.2: what the preview shows is what you get
+- Photos used to be levelled to one average brightness, which threw away tapping on a subject. Now the preview is measured (32x42 pixels) when the shutter is pressed and the engine aims for the same brightness. On finished photos: measured value = -2.92 + 1.33 x stops from the usual target of 0.18.
+- `MANUAL_GAIN` is 0.9, which matches the phone's own JPEG on both lenses (one scene). The 3.2 used for one build was wrong: it compared with an ordinary average, not with the phone's picture.
+- The app's light meter works from the light the measured frame really had. A simulated preview lag of up to 0.8 s no longer makes it swing.
+- Lenses: main (id 0) and ultrawide (id 2, 13.4 mm, f/2.2, fixed focus) both give RAW. The telephoto is not listed, and ids 0-130 were refused on this phone. `Lens.kt` tries the ids known from other Samsung phones and shows a button if one opens.
+- Taste settings scale the look: softness the blurs, grain the sensor noise (as amplitude), colour the saturation and shadow tint, contrast the curve and black point.
+- Waiting for a missing frame ends after 5 s without progress. Unfinished photos get 6 tries, then wait for "Try again" in the settings.
 
 ## Order of work
 1. **Proof:** FZ Check build: capability report plus test DNGs from each lens.

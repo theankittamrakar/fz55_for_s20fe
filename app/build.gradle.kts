@@ -11,8 +11,10 @@ android {
         applicationId = "com.example.fzlook"
         minSdk = 33 // live preview look needs RuntimeShader; the phone runs Android 13
         targetSdk = 34
-        versionCode = 2
-        versionName = "2.0"
+        // Every build gets its own number, shown at the bottom of the settings.
+        val build = System.getenv("GITHUB_RUN_NUMBER")?.toInt() ?: 0
+        versionCode = 100 + build
+        versionName = "3.$build"
         ndk { abiFilters += "arm64-v8a" }
     }
 

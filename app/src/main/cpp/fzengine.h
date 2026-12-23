@@ -18,7 +18,7 @@ struct Raw {
 // see docs/2026-12-23-fz-look-design.md for what is measured and what is guessed.
 struct Look {
     int outWidth = 4608, outHeight = 3456;
-    float fovScale = 26.8f / 28.0f; // crop the phone's 26.8 mm view to 28 mm
+    float view = 26.8f / 28.0f;     // share of the RAW frame shown: lens mm / wanted mm
     float iso = 100;                // ISO an FZ55 would have needed
     float exposure = 0;             // linear gain; 0 = choose automatically
     float target = 0.18f;           // average brightness that automatic exposure aims for
@@ -26,7 +26,6 @@ struct Look {
     float contrast = 0.50f;         // strength of the S curve
     float maxBlack = 0.04f;         // haze up to this much light is cut to black
     float ev = 0;                   // exposure compensation in stops, on top of either
-    float zoom = 1;                 // 1 = 28 mm view
     float lensBlurCentre = 1.25f, lensBlurCorner = 2.6f;  // gaussian sigma, output pixels
     float fringe = 0.0005f;         // red/blue magnification difference
     float falloff = 0.12f;          // light lost in the far corners
@@ -41,6 +40,9 @@ struct Look {
     float shadowCb = -3.5f, shadowCr = -5.0f;  // green tint in the darks
     uint32_t seed = 1;
 };
+
+// The user's own taste. 1 is the FZ55 as measured, 0 leaves that part out, 2 doubles it.
+void applyTaste(Look& look, float softness, float grain, float colour, float contrast);
 
 // Writes full-range YCbCr 4:2:2 (YUY2 byte order), outWidth * outHeight * 2 bytes.
 // The FZ55 saves 4:2:2 JPEGs, and Android's YuvImage takes this layout directly.

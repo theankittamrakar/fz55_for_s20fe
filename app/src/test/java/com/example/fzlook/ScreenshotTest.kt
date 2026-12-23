@@ -30,13 +30,18 @@ class ScreenshotTest {
     @Test fun mainScreen() {
         val activity = Robolectric.buildActivity(MainActivity::class.java).setup().get()
         val root = activity.window.decorView
-        activity.onExposure(200, 16_666_666L)
+        activity.findViewById<View>(R.id.zoomWide).visibility = View.VISIBLE
+        activity.onExposure(Reading(200, 16_666_666L, 0f, 1f, 5200))
         save(root, "1-auto")
         activity.findViewById<View>(R.id.modePro).performClick()
         activity.findViewById<View>(R.id.proShutter).performClick()
         activity.onBusy(true)
         activity.onQueueChanged(2)
         save(root, "2-pro")
+        activity.findViewById<View>(R.id.look).performClick()
+        save(root, "5-look")
+        activity.findViewById<View>(R.id.lookGrain).performClick()
+        save(root, "6-grain")
         activity.findViewById<View>(R.id.options).performClick()
         ShadowLooper.runUiThreadTasksIncludingDelayedTasks()
         save(root, "3-settings")

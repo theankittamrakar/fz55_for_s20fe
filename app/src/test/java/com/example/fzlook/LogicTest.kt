@@ -60,6 +60,51 @@ class LogicTest {
         assertEquals(.666, day[2], .02)
     }
 
+    @Test fun whiteBalanceGuessFindsItsWayBack() {
+        val c1 = doubleArrayOf(.678711, -.164063, -.0810547, -.393555, 1.19336, .166016, -.101563, .268555, .454102)
+        val c2 = doubleArrayOf(1.28027, -.634766, .041992, -.348633, 1.23633, .411133, -.0625, .203125, .606445)
+        for (k in listOf(2300, 3200, 5500, 9000)) ColorMath.neutralFor(k, c1, c2).let {
+            assertEquals(k, ColorMath.kelvinFor(it[0] / it[2], c1, c2))
+        }
+    }
+
+    /** The light meter settles without swinging, even if the preview answers late and exaggerates. */
+    @Test fun meterSettles() {
+        for (late in 0..4) for (slope in listOf(1.0, 1.3)) {
+            val scene = 1e9 // light that looks right
+            var light = scene * 8 // starts 3 stops too bright
+            val frames = ArrayDeque(List(late + 1) { light })
+            var lowest = 9.0
+            repeat(40) {
+                val seen = frames.removeFirst()
+                val stops = Math.log(seen / scene) / Math.log(2.0) * slope
+                light = ColorMath.nextLight(light, seen, stops.toFloat(), 0f)
+                frames.addLast(light)
+                lowest = minOf(lowest, Math.log(light / scene) / Math.log(2.0))
+            }
+            val left = Math.log(light / scene) / Math.log(2.0)
+            assertEquals("late $late, slope $slope", 0.0, left, .15)
+            assertEquals("overshoot, late $late, slope $slope: $lowest", true, lowest > -1.0)
+        }
+    }
+
+    @Test fun previewShowsTheLightOfSlowShutters() {
+        assertEquals(100 to 10_000_000L, ColorMath.previewExposure(100, 10_000_000L, 3200))
+        val (iso, ns) = ColorMath.previewExposure(100, 1_000_000_000L, 3200)
+        assertEquals(1e11, iso.toDouble() * ns, 1e9)
+        assertEquals(3200 to 100_000_000L, ColorMath.previewExposure(100, 30_000_000_000L, 3200)) // all it can do
+    }
+
+    /** Grey levels whose brightness was measured on finished photos (see the design notes). */
+    @Test fun photoBrightnessFollowsThePreview() {
+        fun grey(v: Int) = IntArray(12) { 0xFF shl 24 or (v shl 16) or (v shl 8) or v }
+        val usual = ColorMath.stopsOf(grey(101), 3, 4)
+        assertEquals(0f, usual, .05f)
+        assertEquals(.18f, ColorMath.targetFor(usual), .01f)
+        assertEquals(true, ColorMath.targetFor(ColorMath.stopsOf(grey(50), 3, 4)) < .08f)
+        assertEquals(.5f, ColorMath.targetFor(ColorMath.stopsOf(grey(255), 3, 4)), 0f)
+    }
+
     @Test fun burstPlan() {
         fun plan(iso: Int, seconds: Double) = ColorMath.planBurst(iso, (seconds * 1e9).toLong(), 50, 3200, 57_508)
         // Bright sun, ISO already lowest: one stop darker by a shorter shutter.
@@ -77,7 +122,7 @@ class LogicTest {
         for (i in 0 until 32) raw.putShort(i * 2, (i * 31).toShort())
         val file = File.createTempFile("shot", null)
         try {
-            Shot("a", 8, 4, intArrayOf(1, 0, 2, 1), floatArrayOf(64f, .5f), 6, 12345678901L, 400, 29_000_000L, 50, true, true, raw)
+            Shot("a", 8, 4, intArrayOf(1, 0, 2, 1), floatArrayOf(64f, .5f), 6, 12345678901L, 400, 29_000_000L, 50, true, true, 2.2f, raw)
                 .writeTo(file)
             val back = Shot.readFrom(file)
             assertEquals("a", back.name)
@@ -88,7 +133,21 @@ class LogicTest {
             assertEquals(50, back.equivalentMm)
             assertEquals(true, back.flash)
             assertEquals(true, back.dateStamp)
+            assertEquals(2.2f, back.aperture, 0f)
             assertEquals(raw.apply { rewind() }, back.raw)
+            // A shot left behind by version 2: 21 numbers, no aperture.
+            java.io.DataOutputStream(file.outputStream()).use { out ->
+                out.writeInt(2); out.writeUTF("old"); out.writeInt(2); out.writeInt(2)
+                repeat(4) { out.writeInt(1) }
+                out.writeInt(21); repeat(21) { out.writeFloat(if (it == 19) 2f else 0f) }
+                out.writeInt(1); out.writeLong(1); out.writeInt(100); out.writeLong(1); out.writeInt(56)
+                out.writeBoolean(false); out.writeBoolean(false); out.write(ByteArray(8))
+            }
+            Shot.readFrom(file).let {
+                assertEquals(26, it.params.size)
+                assertEquals(26.8f / 56, it.params[19], 1e-4f)
+                assertEquals(1.8f, it.aperture, 0f)
+            }
             file.writeBytes(file.readBytes().dropLast(3).toByteArray())
             assertThrows(java.io.IOException::class.java) { Shot.readFrom(file) }
         } finally {

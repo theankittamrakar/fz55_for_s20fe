@@ -310,6 +310,20 @@ float setBrightness(Plane img[3], int W, int H, const float* M, const Look& L, f
 
 }  // namespace
 
+void applyTaste(Look& L, float softness, float grain, float colour, float contrast) {
+    auto range = [](float v) { return std::min(2.f, std::max(0.f, v)); };
+    softness = range(softness); grain = range(grain); colour = range(colour); contrast = range(contrast);
+    L.lensBlurCentre = std::max(.3f, L.lensBlurCentre * softness);
+    L.lensBlurCorner = std::max(.3f, L.lensBlurCorner * softness);
+    L.softness = std::min(1.3f, L.softness * softness);
+    L.shotNoise100 *= grain * grain;  // variances, so visible grain follows the setting itself
+    L.readNoise100 *= grain * grain;
+    L.saturation *= colour;
+    L.shadowCb *= std::min(1.f, colour); L.shadowCr *= std::min(1.f, colour);  // no tint in black and white
+    L.contrast *= contrast;
+    L.maxBlack *= contrast;
+}
+
 void render(const Raw& raw, const Look& L, uint8_t* out) {
     const int W = L.outWidth, H = L.outHeight;
     const size_t N = size_t(W) * H;
@@ -332,7 +346,7 @@ void render(const Raw& raw, const Look& L, uint8_t* out) {
 
     // --- FZ55 lens ---
     Plane img[3];
-    const float view = L.fovScale / std::max(1.f, L.zoom);
+    const float view = std::min(1.f, std::max(.05f, L.view));
     const float sx = raw.width * view / W, sy = raw.height * view / H;
     const float scale = std::min(sx, sy);
     for (int c = 0; c < 3; c++) {

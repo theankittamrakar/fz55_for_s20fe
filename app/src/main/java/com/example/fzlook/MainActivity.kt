@@ -41,11 +41,12 @@ import java.io.File
 import java.util.Locale
 import kotlin.concurrent.thread
 import kotlin.math.abs
-import kotlin.math.log2
-import kotlin.math.pow
 import kotlin.math.roundToInt
 
-private enum class Knob(val label: String) { ISO("ISO"), SHUTTER("SHUTTER"), EV("EV"), FOCUS("FOCUS"), WB("WB") }
+private enum class Knob(val label: String) {
+    ISO("ISO"), SHUTTER("SHUTTER"), EV("EV"), FOCUS("FOCUS"), WB("WB"),
+    PRESET("LOOK"), SOFTNESS("SOFTNESS"), GRAIN("GRAIN"), COLOUR("COLOUR"), CONTRAST("CONTRAST")
+}
 
 class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Listener {
 
@@ -64,7 +65,9 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
     private val chips by lazy {
         mapOf(
             Knob.ISO to R.id.proIso, Knob.SHUTTER to R.id.proShutter, Knob.EV to R.id.proEv,
-            Knob.FOCUS to R.id.proFocus, Knob.WB to R.id.proWb
+            Knob.FOCUS to R.id.proFocus, Knob.WB to R.id.proWb,
+            Knob.PRESET to R.id.lookPreset, Knob.SOFTNESS to R.id.lookSoft, Knob.GRAIN to R.id.lookGrain,
+            Knob.COLOUR to R.id.lookColour, Knob.CONTRAST to R.id.lookContrast
         ).mapValues { findViewById<TextView>(it.value) }
     }
     private val sheet by lazy { findViewById<View>(R.id.sheet) }
@@ -72,6 +75,9 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
     private val zoomChips by lazy {
         mapOf(1f to R.id.zoom28, 1.5f to R.id.zoom42, 2f to R.id.zoom56).mapValues { findViewById<TextView>(it.value) }
     }
+    private val wideChip by lazy { findViewById<TextView>(R.id.zoomWide) }
+    private val teleChip by lazy { findViewById<TextView>(R.id.zoomTele) }
+    private val lookButton by lazy { findViewById<TextView>(R.id.look) }
 
     private var camera: CameraController? = null
     private lateinit var queue: PhotoQueue
@@ -81,10 +87,14 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
     private var rotation = 0
     private var resumed = false
     private var sounds = true
-    private var knob = Knob.ISO
-    private var nowIso = 0
-    private var nowNs = 0L
-    private var offBy = 0f // stops from an average brightness, fully manual only
+    private var proKnob = Knob.ISO
+    private var lookKnob = Knob.PRESET
+    private var looking = false // the look panel is open
+    private var lastPro = Pro()
+    private var myTaste: Taste? = null
+    private var now: Reading? = null
+    private var stops: Float? = null // the preview's brightness against an ordinary photo
+    private var lastMillis = 0L
     private var longExposure = false
     private val handler = Handler(Looper.getMainLooper())
     private val sound = MediaActionSound()
@@ -113,6 +123,7 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
             dateStamp = saved.getBoolean("stamp", false),
             compare = saved.getBoolean("compare", false)
         )
+        restore()
         timerSeconds = saved.getInt("timer", 0)
         sounds = saved.getBoolean("sound", true)
         finder.grid = saved.getBoolean("grid", false)
@@ -144,12 +155,39 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
         setUpTopBar()
         setUpSheet()
         setUpGestures()
-        zoomChips.forEach { (zoom, chip) -> chip.setOnClickListener { tick(it); zoomTo(zoom) } }
-        zoomTo(1f)
+        zoomChips.forEach { (zoom, chip) -> chip.setOnClickListener { tick(it); zoomTo(zoom, null) } }
+        zoomTo(1f, null)
         findViewById<View>(R.id.modeAuto).setOnClickListener { tick(it); setPro(false) }
         findViewById<View>(R.id.modePro).setOnClickListener { tick(it); setPro(true) }
-        chips.forEach { (k, chip) -> chip.setOnClickListener { tick(it); knob = k; showMode() } }
+        chips.forEach { (k, chip) ->
+            chip.setOnClickListener {
+                tick(it)
+                when {
+                    k == Knob.EV && settings.pro?.fullyManual == true ->
+                        toast("With ISO and shutter both set by hand, this shows how bright the photo will be.")
+                    k >= Knob.PRESET -> { lookKnob = k; showMode() }
+                    else -> { proKnob = k; showMode() }
+                }
+            }
+        }
+        lookButton.setOnClickListener { tick(it); looking = !looking; showMode() }
         showMode()
+    }
+
+    /** Pro settings and the look come back after a restart. */
+    private fun restore() {
+        fun taste(text: String?) = text?.split(",")?.mapNotNull { it.toIntOrNull()?.coerceIn(0, 200) }
+            ?.takeIf { it.size == 4 }?.let { Taste(it[0], it[1], it[2], it[3]) }
+        myTaste = taste(saved.getString("myLook", null))
+        lastPro = Pro(
+            saved.getInt("proIso", 0).takeIf { it > 0 }, saved.getLong("proNs", 0).takeIf { it > 0 },
+            saved.getFloat("proFocus", -1f).takeIf { it >= 0 }, saved.getInt("proKelvin", 0).takeIf { it > 0 }
+        )
+        settings = settings.copy(
+            taste = taste(saved.getString("look", null)) ?: Taste(),
+            pro = if (saved.getBoolean("pro", false)) lastPro else null
+        )
+        if (settings.ownExposure && settings.flash == Flash.AUTO) settings = settings.copy(flash = Flash.OFF)
     }
 
     // ---- Controls ----
@@ -217,11 +255,19 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
         findViewById<View>(R.id.optCheck).setOnClickListener { checkPhone() }
         findViewById<View>(R.id.options).setOnClickListener { tick(it); showSheet(true) }
         scrim.setOnClickListener { showSheet(false) }
+        findViewById<View>(R.id.optRetry).setOnClickListener { tick(it); queue.retryFailed(); showSheet(false) }
     }
 
     private fun showSheet(show: Boolean) {
         closeSheet.isEnabled = show
         if (show) {
+            val failed = queue.failed().size
+            findViewById<TextView>(R.id.optRetry).run {
+                visibility = if (failed > 0) View.VISIBLE else View.GONE
+                text = if (failed == 1) "Try again: 1 unfinished photo" else "Try again: $failed unfinished photos"
+            }
+            findViewById<TextView>(R.id.version).text = "Version " + packageManager.getPackageInfo(packageName, 0).versionName +
+                if (lastMillis > 0) String.format(Locale.US, "  -  last photo developed in %.1f s", lastMillis / 1000f) else ""
             scrim.alpha = 0f
             scrim.visibility = View.VISIBLE
             sheet.visibility = View.INVISIBLE
@@ -258,8 +304,11 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
     }
 
     private fun setPro(on: Boolean) {
-        if (on == (settings.pro != null)) return
-        change(settings.copy(pro = if (on) lastPro else null, ev = 0f))
+        looking = false
+        if (on != (settings.pro != null)) {
+            saved.edit().putBoolean("pro", on).apply()
+            change(settings.copy(pro = if (on) lastPro else null, ev = 0f))
+        }
         showMode()
     }
 
@@ -267,88 +316,169 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
     private fun changePro(edit: (Pro) -> Pro) {
         val pro = edit(settings.pro ?: return)
         lastPro = pro
+        saved.edit().putInt("proIso", pro.iso ?: 0).putLong("proNs", pro.exposureNs ?: 0)
+            .putFloat("proFocus", pro.focus ?: -1f).putInt("proKelvin", pro.kelvin ?: 0).apply()
         val flash = if (pro.ownExposure && settings.flash == Flash.AUTO) Flash.OFF else settings.flash
-        change(settings.copy(pro = pro, flash = flash))
+        change(settings.copy(pro = pro, flash = flash, ev = if (pro.fullyManual) 0f else settings.ev))
         showTopBar()
         showChips()
     }
 
-    /** Auto has one dial, for brightness. Pro has five settings that take turns on it. */
+    private fun changeTaste(taste: Taste, mine: Boolean) {
+        fun text(t: Taste) = "${t.softness},${t.grain},${t.colour},${t.contrast}"
+        if (mine) myTaste = taste
+        saved.edit().putString("look", text(taste)).putString("myLook", myTaste?.let(::text)).apply()
+        change(settings.copy(taste = taste))
+        if (preview.width > 0) showLook(preview.width, preview.height)
+        showChips()
+    }
+
+    private fun looks() = LOOKS + listOfNotNull(myTaste?.let { "Mine" to it })
+    private fun lookName() = looks().firstOrNull { it.second == settings.taste }?.first ?: "Mine"
+
+    /** Auto has one dial, for brightness. Pro and the look have five settings that take turns on it. */
     private fun showMode() {
         val pro = settings.pro
         findViewById<TextView>(R.id.modeAuto).setTextColor(getColor(if (pro == null) R.color.accent else R.color.dim))
         findViewById<TextView>(R.id.modePro).setTextColor(getColor(if (pro != null) R.color.accent else R.color.dim))
-        findViewById<View>(R.id.proRow).visibility = if (pro == null) View.GONE else View.VISIBLE
+        findViewById<View>(R.id.proRow).visibility = if (pro == null || looking) View.GONE else View.VISIBLE
+        findViewById<View>(R.id.lookRow).visibility = if (looking) View.VISIBLE else View.GONE
+        if (pro?.fullyManual == true && proKnob == Knob.EV) proKnob = Knob.ISO
         showChips()
-        if (pro == null) return showBrightnessDial("BRIGHTNESS")
-        val auto = "AUTO"
-        when (knob) {
-            Knob.EV -> showBrightnessDial("EV")
-            Knob.ISO -> dial.show("ISO", listOf(auto) + Steps.iso.map { "$it" }, Steps.iso.indexOf(pro.iso) + 1, 0,
-                { it == 0 || it % 3 == 1 }) { at -> changePro { it.copy(iso = Steps.iso.getOrNull(at - 1)) } }
-            Knob.SHUTTER -> dial.show("SHUTTER", listOf(auto) + Steps.shutterNs.map(Steps::shutterName),
-                Steps.shutterNs.indexOf(pro.exposureNs) + 1, 0,
-                { it % 3 == 0 }) { at -> changePro { it.copy(exposureNs = Steps.shutterNs.getOrNull(at - 1)) } }
-            Knob.FOCUS -> {
-                val steps = Steps.focus(camera?.closestFocus ?: 10f)
-                dial.show("FOCUS", listOf(auto) + steps.map(Steps::focusName), steps.indexOf(pro.focus) + 1, 0,
-                    { it == 0 || it % 6 == 1 }) { at -> changePro { it.copy(focus = steps.getOrNull(at - 1)) } }
+        when {
+            looking -> showLookDial()
+            pro == null -> showBrightnessDial("BRIGHTNESS")
+            proKnob == Knob.EV -> showBrightnessDial("EV")
+            proKnob == Knob.FOCUS && lens()?.focuses == false ->
+                dial.show("FOCUS", listOf("FIXED"), 0, false, { false }, onTap = {}) {}
+            else -> showProDial(pro)
+        }
+    }
+
+    private fun lens() = settings.lens ?: camera?.lenses?.main
+    private fun isoSteps() = lens()?.isoRange?.let { r -> Steps.iso.filter { it in r } } ?: Steps.iso
+    private fun shutterSteps() = Steps.shutterNs.filter { it >= (lens()?.timeRange?.lower ?: 0L) }
+    private fun focusSteps() = Steps.focus(lens()?.closestFocus ?: 10f)
+
+    /** Where the phone's own choice sits on the dial, so that rolling starts from there. */
+    private fun automaticPosition(): Int {
+        val now = now
+        return when (proKnob) {
+            Knob.ISO -> Steps.nearest(isoSteps().map { it.toDouble() }, (now?.iso ?: 200).toDouble())
+            Knob.SHUTTER -> Steps.nearest(shutterSteps().map { it / 1e9 }, (now?.exposureNs ?: 16_666_666L) / 1e9)
+            Knob.FOCUS -> (now?.focus ?: 0f).let { f -> focusSteps().let { s -> s.indices.minBy { abs(s[it] - f) } } }
+            else -> Steps.nearest(Steps.kelvin.map { it.toDouble() }, (now?.kelvin ?: 5500).toDouble())
+        }
+    }
+
+    private fun showProDial(pro: Pro) {
+        fun <T> dialFor(title: String, steps: List<T>, chosen: T?, name: (T) -> String, major: (Int) -> Boolean, set: (Pro, T?) -> Pro) =
+            dial.show(
+                title, steps.map(name), if (chosen == null) automaticPosition() else maxOf(0, steps.indexOf(chosen)),
+                chosen == null, major, onTap = { changePro { set(it, null) }; showMode() }
+            ) { at -> changePro { set(it, steps[at]) } }
+        when (proKnob) {
+            Knob.ISO -> dialFor("ISO", isoSteps(), pro.iso, { "$it" }, { it % 3 == 0 }) { p, v -> p.copy(iso = v) }
+            Knob.SHUTTER -> dialFor("SHUTTER", shutterSteps(), pro.exposureNs, Steps::shutterName, { it % 3 == 0 }) { p, v ->
+                p.copy(exposureNs = v)
             }
-            Knob.WB -> dial.show("WB", listOf(auto) + Steps.kelvin.map { "${it}K" }, Steps.kelvin.indexOf(pro.kelvin) + 1, 0,
-                { it == 0 || it % 5 == 3 }) { at -> changePro { it.copy(kelvin = Steps.kelvin.getOrNull(at - 1)) } }
+            Knob.FOCUS -> dialFor("FOCUS", focusSteps(), pro.focus, Steps::focusName, { it % 6 == 0 }) { p, v -> p.copy(focus = v) }
+            else -> dialFor("WB", Steps.kelvin, pro.kelvin, { "${it}K" }, { it % 5 == 2 }) { p, v -> p.copy(kelvin = v) }
         }
     }
 
     private fun showBrightnessDial(title: String) {
         val steps = (-20..20).toList() // tenths of a stop
-        dial.show(title, steps.map(::stops), (settings.ev * 10).roundToInt() + 20, 20, { it % 5 == 0 }) {
+        dial.show(
+            title, steps.map(::stopsText), (settings.ev * 10).roundToInt() + 20, false, { it % 5 == 0 },
+            onTap = { dial.rollTo(20) }
+        ) {
             change(settings.copy(ev = steps[it] / 10f))
             showChips()
         }
     }
 
-    private fun stops(tenths: Int) = if (tenths == 0) "0" else String.format(Locale.US, "%+.1f", tenths / 10f)
-
-    /** Yellow marks a setting fixed by hand. White ones are automatic and show what the phone chose. */
-    private fun showChips() {
-        val pro = settings.pro ?: return
-        for ((k, chip) in chips) {
-            val (value, fixed) = when (k) {
-                Knob.ISO -> (if (nowIso > 0) "${pro.iso ?: nowIso}" else "-") to (pro.iso != null)
-                Knob.SHUTTER -> Steps.shutterName(pro.exposureNs ?: nowNs) to (pro.exposureNs != null)
-                // With ISO and shutter both fixed there is nothing left to adjust, so EV becomes a light meter.
-                Knob.EV -> if (pro.fullyManual) stops((offBy * 10).roundToInt().coerceIn(-50, 50)) to false
-                else stops((settings.ev * 10).roundToInt()) to (settings.ev != 0f)
-                Knob.FOCUS -> (pro.focus?.let(Steps::focusName) ?: "Auto") to (pro.focus != null)
-                Knob.WB -> (pro.kelvin?.let { "${it}K" } ?: "Auto") to (pro.kelvin != null)
+    private fun showLookDial() {
+        if (lookKnob == Knob.PRESET) {
+            val looks = looks()
+            val at = looks.indexOfFirst { it.second == settings.taste }
+            dial.show("LOOK", looks.map { it.first }, at, false, { true }, 84f, onTap = { dial.rollTo(0) }) {
+                changeTaste(looks[it].second, mine = false)
             }
-            val name = if (k == Knob.EV && pro.fullyManual) "METER" else k.label
-            chip.text = SpannableStringBuilder("$name\n$value").apply {
-                setSpan(RelativeSizeSpan(.72f), 0, name.length, 0)
-                setSpan(ForegroundColorSpan(getColor(if (k == knob) R.color.accent else R.color.dim)), 0, name.length, 0)
-                setSpan(ForegroundColorSpan(getColor(if (fixed) R.color.accent else R.color.text)), name.length, length, 0)
-            }
-            chip.contentDescription = "$name $value" + if (fixed) ", set by hand" else ""
-            chip.isSelected = k == knob
+            return
+        }
+        val steps = (0..20).map { it * 10 }
+        dial.show(
+            lookKnob.label, steps.map { "$it" }, amount(lookKnob) / 10, false, { it % 5 == 0 }, onTap = { dial.rollTo(10) }
+        ) { at ->
+            val t = settings.taste
+            changeTaste(
+                when (lookKnob) {
+                    Knob.SOFTNESS -> t.copy(softness = steps[at])
+                    Knob.GRAIN -> t.copy(grain = steps[at])
+                    Knob.COLOUR -> t.copy(colour = steps[at])
+                    else -> t.copy(contrast = steps[at])
+                }, mine = true
+            )
         }
     }
 
-    /** With a fixed ISO or shutter the phone stops metering, so the app measures the preview itself. */
+    private fun amount(k: Knob) = when (k) {
+        Knob.SOFTNESS -> settings.taste.softness
+        Knob.GRAIN -> settings.taste.grain
+        Knob.COLOUR -> settings.taste.colour
+        else -> settings.taste.contrast
+    }
+
+    private fun stopsText(tenths: Int) = if (tenths == 0) "0" else String.format(Locale.US, "%+.1f", tenths / 10f)
+
+    /** Yellow marks a setting fixed by hand. White ones are automatic and show what the phone chose. */
+    private fun showChips() {
+        lookButton.text = lookName()
+        lookButton.contentDescription = "Look: ${lookName()}"
+        lookButton.setTextColor(getColor(if (looking) R.color.accent else R.color.text))
+        val pro = settings.pro ?: Pro()
+        val now = now
+        for ((k, chip) in chips) {
+            if ((k >= Knob.PRESET) != looking) continue // not on screen
+            val (value, fixed) = when (k) {
+                Knob.ISO -> "${pro.iso ?: now?.iso ?: "-"}" to (pro.iso != null)
+                Knob.SHUTTER -> Steps.shutterName(pro.exposureNs ?: now?.exposureNs ?: 0) to (pro.exposureNs != null)
+                // With ISO and shutter both fixed there is nothing left to adjust, so EV becomes a light meter.
+                Knob.EV -> if (pro.fullyManual) {
+                    val off = (stops ?: 0f) + (now?.missing ?: 0f)
+                    stopsText((off * 10).roundToInt().coerceIn(-50, 50)) to false
+                } else stopsText((settings.ev * 10).roundToInt()) to (settings.ev != 0f)
+                Knob.FOCUS -> if (lens()?.focuses == false) "Fixed" to false
+                else (pro.focus?.let(Steps::focusName) ?: "Auto") to (pro.focus != null)
+                Knob.WB -> (pro.kelvin?.let { "${it}K" } ?: "Auto") to (pro.kelvin != null)
+                Knob.PRESET -> lookName() to false
+                else -> "${amount(k)}" to (amount(k) != 100)
+            }
+            val name = if (k == Knob.EV && pro.fullyManual) "METER" else k.label
+            val chosen = k == if (looking) lookKnob else proKnob
+            chip.text = SpannableStringBuilder("$name\n$value").apply {
+                setSpan(RelativeSizeSpan(.72f), 0, name.length, 0)
+                setSpan(ForegroundColorSpan(getColor(if (chosen) R.color.accent else R.color.dim)), 0, name.length, 0)
+                setSpan(ForegroundColorSpan(getColor(if (fixed) R.color.accent else R.color.text)), name.length, length, 0)
+            }
+            chip.contentDescription = "$name $value" + if (fixed) ", set by hand" else ""
+            chip.isSelected = chosen
+        }
+    }
+
+    /** Measures the preview: photos are developed to match it, and Pro's automatic half steers by it. */
     private val measure = object : Runnable {
         override fun run() {
             handler.postDelayed(this, 200)
-            if (!settings.ownExposure || longExposure || !preview.isAvailable) return
-            val small = preview.getBitmap(24, 32) ?: return
-            val pixels = IntArray(24 * 32)
-            small.getPixels(pixels, 0, 24, 0, 0, 24, 32)
+            if (longExposure || now == null || !preview.isAvailable) return
+            val small = preview.getBitmap(32, 32 * 4 / 3) ?: return
+            val pixels = IntArray(small.width * small.height)
+            small.getPixels(pixels, 0, small.width, 0, 0, small.width, small.height)
+            val measured = ColorMath.stopsOf(pixels, small.width, small.height)
             small.recycle()
-            var sum = 0.0
-            for (p in pixels) {
-                val v = (.299 * (p shr 16 and 255) + .587 * (p shr 8 and 255) + .114 * (p and 255)) / 255
-                sum += log2(v.pow(2.2) + .002)
-            }
-            offBy = (sum / pixels.size - log2(.16)).toFloat()
-            camera?.meter(offBy)
+            stops = measured
+            if (settings.ownExposure) camera?.meter(measured)
         }
     }
 
@@ -356,7 +486,7 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
     private fun setUpGestures() {
         val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(d: ScaleGestureDetector): Boolean {
-                zoomTo(settings.zoom * d.scaleFactor)
+                zoomTo(settings.zoom * d.scaleFactor, settings.lens)
                 return true
             }
         })
@@ -383,12 +513,44 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
         }
     }
 
-    private fun zoomTo(value: Float) {
-        // Past 3x a crop of this sensor has too few pixels left to look like a photo.
-        change(settings.copy(zoom = value.coerceIn(1f, 3f)))
-        zoomChips.forEach { (zoom, chip) ->
-            chip.setTextColor(getColor(if (abs(zoom - settings.zoom) < .03f) R.color.accent else R.color.text))
+    /** [lens] is null for the main one. Pinching stays on a lens; the buttons change it. */
+    private fun zoomTo(value: Float, lens: Lens?) {
+        val lenses = camera?.lenses
+        val range = when {
+            lens == null -> 1f..3f // past 3x a crop of this sensor has too few pixels left
+            lens === lenses?.wide -> WIDE_ZOOM..1f
+            else -> teleZoom(lens)..5f // 140 mm, where the FZ55 ends too
         }
+        val switched = lens !== settings.lens
+        if (switched) forgetReading()
+        change(settings.copy(lens = lens, zoom = value.coerceIn(range)))
+        fun mark(chip: TextView, on: Boolean) = chip.setTextColor(getColor(if (on) R.color.accent else R.color.text))
+        zoomChips.forEach { (zoom, chip) -> mark(chip, lens == null && abs(zoom - settings.zoom) < .03f) }
+        mark(wideChip, lens != null && lens === lenses?.wide)
+        mark(teleChip, lens != null && lens === lenses?.tele)
+        if (switched) showMode() // the other lens has other limits
+    }
+
+    private fun teleZoom(tele: Lens) = tele.mm / 28 * 1.03f
+
+    private fun showLensButtons(lenses: Lenses) {
+        lenses.wide?.let { wide ->
+            wideChip.visibility = View.VISIBLE
+            wideChip.setOnClickListener { tick(it); zoomTo(WIDE_ZOOM, wide) }
+        }
+        lenses.tele?.let { tele ->
+            val mm = (28 * teleZoom(tele)).roundToInt()
+            teleChip.text = "$mm"
+            teleChip.contentDescription = "Telephoto, $mm millimetres"
+            teleChip.visibility = View.VISIBLE
+            teleChip.setOnClickListener { tick(it); zoomTo(teleZoom(tele), tele) }
+        }
+    }
+
+    /** What was measured before the camera restarted says nothing about the new picture. */
+    private fun forgetReading() {
+        now = null
+        stops = null
     }
 
     private fun change(new: CameraSettings) {
@@ -401,6 +563,8 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
     private fun showLook(width: Int, height: Int) {
         val shader = RuntimeShader(PREVIEW_LOOK)
         shader.setFloatUniform("size", width.toFloat(), height.toFloat())
+        shader.setFloatUniform("colour", settings.taste.colour / 100f)
+        shader.setFloatUniform("contrast", settings.taste.contrast / 100f)
         preview.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "content"))
     }
 
@@ -447,7 +611,12 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
         info.setOnClickListener(null)
         info.isClickable = false
         try {
-            val c = camera ?: CameraController(applicationContext, this).also { camera = it }
+            val c = camera ?: CameraController(applicationContext, this).also {
+                camera = it
+                showLensButtons(it.lenses)
+                showMode()
+            }
+            forgetReading()
             c.update(settings)
             c.open(texture)
         } catch (e: Exception) {
@@ -476,7 +645,7 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
                 secondsLeft = timerSeconds
                 count.run()
             }
-            else -> camera?.takePhoto(rotation)
+            else -> camera?.takePhoto(rotation, stops)
         }
     }
 
@@ -484,7 +653,7 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
         override fun run() {
             if (secondsLeft == 0) {
                 countdown.visibility = View.GONE
-                camera?.takePhoto(rotation)
+                camera?.takePhoto(rotation, stops)
                 return
             }
             countdown.text = secondsLeft.toString()
@@ -504,13 +673,27 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
         countdown.visibility = View.GONE
     }
 
-    override fun onExposure(iso: Int, exposureNs: Long) {
+    override fun onExposure(now: Reading) {
         if (longExposure) return // its message stays up
-        nowIso = iso
-        nowNs = exposureNs
+        this.now = now
         val zoom = "${(28 * settings.zoom).roundToInt()}mm"
-        // Pro shows these on its own buttons.
-        info.text = if (settings.pro != null) zoom else "${Steps.shutterName(exposureNs)}  ISO $iso  $zoom"
+        val pro = settings.pro
+        val fixed = pro != null && !looking && when (proKnob) {
+            Knob.ISO -> pro.iso != null
+            Knob.SHUTTER -> pro.exposureNs != null
+            Knob.FOCUS -> pro.focus != null
+            Knob.WB -> pro.kelvin != null
+            else -> false
+        }
+        // Pro shows the exposure on its own buttons.
+        info.text = when {
+            fixed -> "$zoom  tap the dial for AUTO"
+            pro != null -> zoom
+            else -> "${Steps.shutterName(now.exposureNs)}  ISO ${now.iso}  $zoom"
+        }
+        if (pro != null && !looking && proKnob != Knob.EV && lens()?.let { proKnob != Knob.FOCUS || it.focuses } != false) {
+            dial.follow(automaticPosition())
+        }
         showChips()
     }
 
@@ -566,7 +749,10 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
         }
     }
 
-    override fun onPhotoSaved(uri: Uri, millis: Long) = showThumbnail(uri)
+    override fun onPhotoSaved(uri: Uri, millis: Long) {
+        lastMillis = millis
+        showThumbnail(uri)
+    }
 
     override fun onPhotoFailed(message: String) = toast("A photo could not be processed: $message")
 
@@ -591,18 +777,26 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
     }
 
     companion object {
-        private var lastPro = Pro()
+        private const val WIDE_ZOOM = .5f
+
+        /** Softness, grain, colour, contrast. */
+        private val LOOKS = listOf(
+            "FZ55" to Taste(), "Crisp" to Taste(30, 50, 100, 100), "Dreamy" to Taste(160, 60, 90, 70),
+            "Gritty" to Taste(100, 180, 110, 140), "Vivid" to Taste(80, 80, 140, 120), "Mono" to Taste(90, 140, 0, 120)
+        )
 
         /** The phone's preview already has contrast, so this adds only part of the engine's curve. */
         private const val PREVIEW_LOOK = """
             uniform shader content;
             uniform float2 size;
+            uniform float colour;
+            uniform float contrast;
             half4 main(float2 p) {
                 float3 c = float3(content.eval(p).rgb);
-                c = clamp((c * 0.7 + c * c * (3.0 - 2.0 * c) * 0.3) * 1.03, 0.0, 1.0);
+                c = clamp(mix(c, c * c * (3.0 - 2.0 * c), 0.3 * contrast) * 1.03, 0.0, 1.0);
                 float y = dot(c, float3(0.299, 0.587, 0.114));
-                c = y + (c - y) * 1.12;
-                float dark = max(0.0, 1.0 - y / 0.43);
+                c = y + (c - y) * 1.12 * colour;
+                float dark = max(0.0, 1.0 - y / 0.43) * min(1.0, colour);
                 float cb = -0.0137 * dark;
                 float cr = -0.0196 * dark;
                 c += float3(1.402 * cr, -0.344 * cb - 0.714 * cr, 1.772 * cb);

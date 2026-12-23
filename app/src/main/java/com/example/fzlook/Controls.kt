@@ -53,7 +53,7 @@ class FinderFrame(context: Context, attrs: AttributeSet?) : FrameLayout(context,
 /** A ruler you roll with a thumb. Every mark is a setting, and each one clicks. */
 class DialView(context: Context, attrs: AttributeSet?) : View(context, attrs) {
     private val dp = resources.displayMetrics.density
-    private val gap = 16 * dp
+    private var gap = 16 * dp
     private val accent = ContextCompat.getColor(context, R.color.accent)
     private val tick = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeWidth = 1.5f * dp; strokeCap = Paint.Cap.ROUND }
     private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -65,7 +65,8 @@ class DialView(context: Context, attrs: AttributeSet?) : View(context, attrs) {
     private val bigText = 14 * resources.displayMetrics.scaledDensity
     private var title = ""
     private var labels = listOf("")
-    private var home = 0
+    private var auto = false
+    private var onTap: () -> Unit = {}
     private var numbered: (Int) -> Boolean = { true }
     private var position = 0f // in steps
     private var index = 0
@@ -77,29 +78,45 @@ class DialView(context: Context, attrs: AttributeSet?) : View(context, attrs) {
 
     init {
         isFocusable = true
-        setOnClickListener { if (index != home) rollTo(home) } // a tap goes back to the start
+        setOnClickListener { onTap() }
     }
 
-    /** [home] is where a tap returns to. [numbered] picks the marks that get a label. */
+    /**
+     * [auto] means the phone picks the value: the dial then shows it through [follow], and takes
+     * over from there when it is rolled. [numbered] picks the marks that get a label.
+     */
     fun show(
-        title: String, labels: List<String>, selected: Int, home: Int,
-        numbered: (Int) -> Boolean, onChange: (Int) -> Unit
+        title: String, labels: List<String>, selected: Int, auto: Boolean, numbered: (Int) -> Boolean,
+        spacing: Float = 16f, onTap: () -> Unit, onChange: (Int) -> Unit
     ) {
         settle?.cancel()
         this.title = title
         this.labels = labels
-        this.home = home
+        this.auto = auto
         this.numbered = numbered
+        this.onTap = onTap
         this.onChange = onChange
-        index = selected
-        position = selected.toFloat()
+        gap = spacing * dp
+        index = selected.coerceIn(0, labels.lastIndex)
+        position = index.toFloat()
         describe()
         invalidate()
     }
 
+    /** Shows what the phone has just chosen, unless a thumb is on the dial. */
+    fun follow(at: Int) {
+        if (!auto || velocity != null || settle?.isRunning == true || at !in labels.indices || at == index) return
+        index = at
+        position = at.toFloat()
+        describe()
+        invalidate()
+    }
+
+    private fun shown() = if (auto) "AUTO" else labels[index]
+
     private fun describe() {
         contentDescription = title
-        stateDescription = labels[index]
+        stateDescription = shown()
     }
 
     private fun moveTo(value: Float) {
@@ -107,6 +124,7 @@ class DialView(context: Context, attrs: AttributeSet?) : View(context, attrs) {
         val now = position.roundToInt()
         if (now != index) {
             index = now
+            auto = false
             performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             describe()
             onChange(now)
@@ -114,7 +132,7 @@ class DialView(context: Context, attrs: AttributeSet?) : View(context, attrs) {
         invalidate()
     }
 
-    private fun rollTo(target: Int) {
+    fun rollTo(target: Int) {
         settle?.cancel()
         settle = ValueAnimator.ofFloat(position, target.toFloat()).apply {
             duration = 220
@@ -163,7 +181,7 @@ class DialView(context: Context, attrs: AttributeSet?) : View(context, attrs) {
     override fun onDraw(canvas: Canvas) {
         val centre = width / 2f
         val base = height - 6 * dp
-        val chosenLabel = "$title  ${labels[index]}"
+        val chosenLabel = "$title  ${shown()}"
         text.textSize = bigText
         val room = text.measureText(chosenLabel) / 2 + 10 * dp // kept clear for the chosen label
         text.color = accent
