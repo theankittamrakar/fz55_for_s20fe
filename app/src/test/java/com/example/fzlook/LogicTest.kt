@@ -31,12 +31,24 @@ class LogicTest {
         assertEquals(682, ColorMath.phoneIsoFor(3200, 50, 3200))
     }
 
+    @Test fun burstPlan() {
+        fun plan(iso: Int, seconds: Double) = ColorMath.planBurst(iso, (seconds * 1e9).toLong(), 50, 3200, 57_508)
+        // Bright sun, ISO already lowest: one stop darker by a shorter shutter.
+        plan(50, 1 / 1000.0).let { assertEquals(50, it.iso); assertEquals(500_000L, it.exposureNs); assertEquals(4, it.frames) }
+        // Indoors: the darker frame comes from ISO alone, so no light is lost.
+        plan(400, 1 / 60.0).let { assertEquals(200, it.iso); assertEquals(16_666_666L, it.exposureNs); assertEquals(6, it.frames) }
+        // Dim: the slow shutter becomes 1/30 s.
+        plan(1223, 1 / 13.0).let { assertEquals(33_333_333L, it.exposureNs); assertEquals(1411, it.iso); assertEquals(8, it.frames) }
+        // Very dark: ISO is at its limit, so the shutter may slow down again, to 1/12 s at most.
+        plan(3200, .146).let { assertEquals(3200, it.iso); assertEquals(73_000_000L, it.exposureNs) }
+    }
+
     @Test fun shotSurvivesSavingAndRejectsCutFiles() {
         val raw = ByteBuffer.allocateDirect(8 * 4 * 2).order(ByteOrder.nativeOrder())
         for (i in 0 until 32) raw.putShort(i * 2, (i * 31).toShort())
         val file = File.createTempFile("shot", null)
         try {
-            Shot("a", 8, 4, intArrayOf(1, 0, 2, 1), floatArrayOf(64f, .5f), 6, 12345678901L, 400, 29_000_000L, 50, true, raw)
+            Shot("a", 8, 4, intArrayOf(1, 0, 2, 1), floatArrayOf(64f, .5f), 6, 12345678901L, 400, 29_000_000L, 50, true, true, raw)
                 .writeTo(file)
             val back = Shot.readFrom(file)
             assertEquals("a", back.name)
@@ -46,6 +58,7 @@ class LogicTest {
             assertEquals(29_000_000L, back.exposureNs)
             assertEquals(50, back.equivalentMm)
             assertEquals(true, back.flash)
+            assertEquals(true, back.dateStamp)
             assertEquals(raw.apply { rewind() }, back.raw)
             file.writeBytes(file.readBytes().dropLast(3).toByteArray())
             assertThrows(java.io.IOException::class.java) { Shot.readFrom(file) }

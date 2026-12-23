@@ -2,10 +2,13 @@ package com.example.fzlook
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.content.ContentUris
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Color
+import android.content.res.ColorStateList
+import android.graphics.Bitmap
 import android.graphics.RenderEffect
 import android.graphics.RuntimeShader
 import android.graphics.SurfaceTexture
@@ -14,9 +17,9 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.provider.MediaStore
 import android.util.Size
 import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.OrientationEventListener
@@ -24,31 +27,39 @@ import android.view.ScaleGestureDetector
 import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
-import android.widget.Button
 import android.widget.ImageButton
-import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
 import java.io.File
 import java.util.Locale
+import kotlin.concurrent.thread
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Listener {
 
-    private lateinit var preview: TextureView
-    private lateinit var focusRing: View
-    private lateinit var countdown: TextView
-    private lateinit var info: TextView
-    private lateinit var queueText: TextView
-    private lateinit var lastPhoto: ImageButton
-    private lateinit var slider1: SeekBar
-    private lateinit var slider2: SeekBar
-    private lateinit var label1: TextView
-    private lateinit var label2: TextView
-    private lateinit var manualRow: View
-    private lateinit var zoomButtons: Map<Float, Button>
+    private val preview by lazy { findViewById<TextureView>(R.id.preview) }
+    private val finder by lazy { findViewById<FinderFrame>(R.id.finder) }
+    private val blink by lazy { findViewById<View>(R.id.blink) }
+    private val focusRing by lazy { findViewById<View>(R.id.focusRing) }
+    private val countdown by lazy { findViewById<TextView>(R.id.countdown) }
+    private val info by lazy { findViewById<TextView>(R.id.info) }
+    private val status by lazy { findViewById<TextView>(R.id.status) }
+    private val lastPhoto by lazy { findViewById<ImageButton>(R.id.lastPhoto) }
+    private val shutter by lazy { findViewById<ShutterButton>(R.id.shutter) }
+    private val flash by lazy { findViewById<ImageButton>(R.id.flash) }
+    private val timer by lazy { findViewById<ImageButton>(R.id.timer) }
+    private val dial1 by lazy { findViewById<DialView>(R.id.dial1) }
+    private val dial2 by lazy { findViewById<DialView>(R.id.dial2) }
+    private val sheet by lazy { findViewById<View>(R.id.sheet) }
+    private val scrim by lazy { findViewById<View>(R.id.scrim) }
+    private val zoomChips by lazy {
+        mapOf(1f to R.id.zoom28, 1.5f to R.id.zoom42, 2f to R.id.zoom56).mapValues { findViewById<TextView>(it.value) }
+    }
 
     private var camera: CameraController? = null
     private lateinit var queue: PhotoQueue
@@ -56,43 +67,38 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
     private var timerSeconds = 0
     private var secondsLeft = 0
     private var rotation = 0
-    private var lastUri: Uri? = null
     private var resumed = false
-    private var savedMessage = ""
+    private var sounds = true
     private val handler = Handler(Looper.getMainLooper())
     private val sound = MediaActionSound()
     private val saved by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
-
     private lateinit var orientation: OrientationEventListener
+
+    private val closeSheet = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() = showSheet(false)
+    }
 
     private val askCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) openCamera() else toast("FZ Look needs the camera. Allow it in the phone's settings.")
     }
 
-    @SuppressLint("ClickableViewAccessibility") // the shutter and zoom buttons cover the same actions
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        preview = findViewById(R.id.preview)
-        focusRing = findViewById(R.id.focusRing)
-        countdown = findViewById(R.id.countdown)
-        info = findViewById(R.id.info)
-        queueText = findViewById(R.id.queue)
-        lastPhoto = findViewById(R.id.lastPhoto)
-        slider1 = findViewById(R.id.slider1)
-        slider2 = findViewById(R.id.slider2)
-        label1 = findViewById(R.id.label1)
-        label2 = findViewById(R.id.label2)
-        manualRow = findViewById(R.id.manualRow)
         sound.load(MediaActionSound.SHUTTER_CLICK)
         queue = PhotoQueue.get(this)
+        onBackPressedDispatcher.addCallback(this, closeSheet)
 
         settings = settings.copy(
             flash = Flash.entries.getOrElse(saved.getInt("flash", 0)) { Flash.OFF },
-            keepDng = saved.getBoolean("dng", true)
+            keepDng = saved.getBoolean("dng", true),
+            dateStamp = saved.getBoolean("stamp", false),
+            compare = saved.getBoolean("compare", false)
         )
         timerSeconds = saved.getInt("timer", 0)
+        sounds = saved.getBoolean("sound", true)
+        finder.grid = saved.getBoolean("grid", false)
 
         preview.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(t: SurfaceTexture, w: Int, h: Int) {
@@ -109,114 +115,166 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
         }
         orientation = object : OrientationEventListener(this) {
             override fun onOrientationChanged(degrees: Int) {
-                if (degrees != ORIENTATION_UNKNOWN) rotation = (degrees + 45) / 90 * 90 % 360
+                if (degrees == ORIENTATION_UNKNOWN) return
+                // Turn only when clearly past the corner, so icons do not flicker at 45 degrees.
+                val off = abs((degrees - rotation + 540) % 360 - 180)
+                if (off > 55) turnTo((degrees + 45) / 90 * 90 % 360)
             }
         }
 
-        findViewById<View>(R.id.shutter).setOnClickListener { shutter() }
-        lastPhoto.setOnClickListener { openLastPhoto() }
-        setUpOptions()
-        setUpSliders()
+        shutter.setOnClickListener { press() }
+        lastPhoto.setOnClickListener { startActivity(Intent(this, GalleryActivity::class.java)) }
+        setUpTopBar()
+        setUpSheet()
         setUpGestures()
-        findLastPhoto()
+        zoomChips.forEach { (zoom, chip) -> chip.setOnClickListener { tick(it); zoomTo(zoom) } }
+        zoomTo(1f)
+        findViewById<View>(R.id.modeAuto).setOnClickListener { tick(it); setManual(false) }
+        findViewById<View>(R.id.modeManual).setOnClickListener { tick(it); setManual(true) }
+        showMode()
     }
 
-    private fun setUpOptions() {
-        val flash: Button = findViewById(R.id.flash)
-        val timer: Button = findViewById(R.id.timer)
-        val dng: Button = findViewById(R.id.dng)
-        val mode: Button = findViewById(R.id.mode)
-        fun showLabels() {
-            flash.text = when (settings.flash) {
-                Flash.OFF -> "Flash off"
-                Flash.AUTO -> "Flash auto"
-                Flash.ON -> "Flash on"
-            }
-            timer.text = if (timerSeconds == 0) "Timer off" else "Timer ${timerSeconds}s"
-            dng.text = if (settings.keepDng) "RAW kept" else "RAW off"
-            mode.text = if (settings.manual == null) "Auto" else "Manual"
+    // ---- Controls ----
+
+    private fun tick(view: View) = view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+
+    /** The screen stays upright; the icons turn with the phone instead. */
+    private fun turnTo(degrees: Int) {
+        rotation = degrees
+        for (view in listOf(flash, timer, findViewById(R.id.options), lastPhoto) + zoomChips.values) {
+            var by = (-degrees - view.rotation) % 360
+            if (by > 180) by -= 360 else if (by < -180) by += 360
+            view.animate().rotationBy(by).setDuration(220).start()
         }
+    }
+
+    private fun setUpTopBar() {
         flash.setOnClickListener {
-            // Metering for auto flash needs auto exposure, so manual only has off and on.
+            tick(it)
+            // Automatic flash needs automatic exposure, so manual only has off and on.
             val next = Flash.entries[(settings.flash.ordinal + 1) % 3]
             change(settings.copy(flash = if (settings.manual != null && next == Flash.AUTO) Flash.ON else next))
-            showLabels()
+            showTopBar()
         }
         timer.setOnClickListener {
+            tick(it)
             timerSeconds = when (timerSeconds) { 0 -> 2; 2 -> 10; else -> 0 }
             saved.edit().putInt("timer", timerSeconds).apply()
-            showLabels()
+            showTopBar()
         }
-        dng.setOnClickListener {
-            change(settings.copy(keepDng = !settings.keepDng))
-            showLabels()
-        }
-        mode.setOnClickListener {
-            val manual = settings.manual == null
-            change(settings.copy(
-                manual = if (manual) Manual(ISO_STEPS[0], SHUTTER_STEPS[DEFAULT_SHUTTER].second) else null,
-                flash = if (manual && settings.flash == Flash.AUTO) Flash.OFF else settings.flash,
-                ev = 0f
-            ))
-            setUpSliders()
-            showLabels()
-        }
-        zoomButtons = mapOf(
-            1f to findViewById(R.id.zoom28), 50f / 28 to findViewById(R.id.zoom50), 5f to findViewById(R.id.zoom140)
-        )
-        zoomButtons.forEach { (zoom, button) -> button.setOnClickListener { zoomTo(zoom) } }
-        zoomTo(1f)
-        showLabels()
+        showTopBar()
     }
 
-    /** Auto shows one slider (brightness); manual shows ISO and shutter speed. */
-    private fun setUpSliders() {
-        slider1.setOnSeekBarChangeListener(null)
-        slider2.setOnSeekBarChangeListener(null)
+    private fun showTopBar() {
+        val lit = ColorStateList.valueOf(getColor(R.color.accent))
+        val plain = ColorStateList.valueOf(getColor(R.color.text))
+        val (icon, name) = when (settings.flash) {
+            Flash.OFF -> R.drawable.ic_flash_off to "Flash off"
+            Flash.AUTO -> R.drawable.ic_flash_auto to "Flash automatic"
+            Flash.ON -> R.drawable.ic_flash_on to "Flash on"
+        }
+        flash.setImageResource(icon)
+        flash.contentDescription = name
+        flash.imageTintList = if (settings.flash == Flash.OFF) plain else lit
+        timer.contentDescription = if (timerSeconds == 0) "Timer off" else "Timer $timerSeconds seconds"
+        timer.imageTintList = if (timerSeconds == 0) plain else lit
+        findViewById<TextView>(R.id.timerBadge).text = if (timerSeconds == 0) "" else "$timerSeconds"
+    }
+
+    private fun setUpSheet() {
+        fun option(id: Int, on: Boolean, key: String, action: (Boolean) -> Unit) =
+            findViewById<SwitchCompat>(id).run {
+                isChecked = on
+                setOnCheckedChangeListener { view, checked ->
+                    tick(view)
+                    saved.edit().putBoolean(key, checked).apply()
+                    action(checked)
+                }
+            }
+        option(R.id.optGrid, finder.grid, "grid") { finder.grid = it }
+        option(R.id.optStamp, settings.dateStamp, "stamp") { change(settings.copy(dateStamp = it)) }
+        option(R.id.optSound, sounds, "sound") { sounds = it }
+        option(R.id.optDng, settings.keepDng, "dng") { change(settings.copy(keepDng = it)) }
+        option(R.id.optCompare, settings.compare, "compare") { change(settings.copy(compare = it)) }
+        findViewById<View>(R.id.optCheck).setOnClickListener { checkPhone() }
+        findViewById<View>(R.id.options).setOnClickListener { tick(it); showSheet(true) }
+        scrim.setOnClickListener { showSheet(false) }
+    }
+
+    private fun showSheet(show: Boolean) {
+        closeSheet.isEnabled = show
+        if (show) {
+            scrim.alpha = 0f
+            scrim.visibility = View.VISIBLE
+            sheet.visibility = View.INVISIBLE
+            sheet.post {
+                sheet.translationY = sheet.height.toFloat()
+                sheet.visibility = View.VISIBLE
+                sheet.animate().translationY(0f).setDuration(240).withEndAction(null).start()
+            }
+            scrim.animate().alpha(1f).setDuration(240).withEndAction(null).start()
+        } else {
+            sheet.animate().translationY(sheet.height.toFloat()).setDuration(180)
+                .withEndAction { sheet.visibility = View.GONE }.start()
+            scrim.animate().alpha(0f).setDuration(180).withEndAction { scrim.visibility = View.GONE }.start()
+        }
+    }
+
+    private fun checkPhone() {
+        toast("Checking...")
+        thread {
+            val report = try {
+                CameraController.describePhone(applicationContext)
+            } catch (e: Exception) {
+                "The check failed: ${e.message}"
+            }
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                AlertDialog.Builder(this).setTitle("Phone cameras").setMessage(report)
+                    .setPositiveButton("Copy") { _, _ ->
+                        getSystemService(ClipboardManager::class.java)
+                            .setPrimaryClip(ClipData.newPlainText("Phone cameras", report))
+                    }.setNegativeButton("Close", null).show()
+            }
+        }
+    }
+
+    private fun setManual(manual: Boolean) {
+        if (manual == (settings.manual != null)) return
+        change(settings.copy(
+            manual = if (manual) Manual(ISO_STEPS[HOME_ISO], SHUTTER_STEPS[HOME_SHUTTER].second) else null,
+            flash = if (manual && settings.flash == Flash.AUTO) Flash.OFF else settings.flash,
+            ev = 0f
+        ))
+        showTopBar()
+        showMode()
+    }
+
+    /** Automatic has one dial, for brightness. Manual has ISO and shutter speed. */
+    private fun showMode() {
         val manual = settings.manual
-        manualRow.visibility = if (manual == null) View.GONE else View.VISIBLE
+        findViewById<TextView>(R.id.modeAuto).setTextColor(getColor(if (manual == null) R.color.accent else R.color.dim))
+        findViewById<TextView>(R.id.modeManual).setTextColor(getColor(if (manual != null) R.color.accent else R.color.dim))
+        dial2.visibility = if (manual == null) View.GONE else View.VISIBLE
         if (manual == null) {
-            slider1.contentDescription = "Brightness"
-            slider1.max = 18
-            slider1.progress = 9 + (settings.ev * 3).roundToInt()
-            label1.text = evLabel(settings.ev)
-            onMove(slider1) {
-                val ev = (it - 9) / 3f
-                label1.text = evLabel(ev)
-                change(settings.copy(ev = ev))
+            val labels = (-6..6).map { if (it % 3 == 0) String.format(Locale.US, "%+d", it / 3).replace("+0", "0") else fraction(it) }
+            dial1.show("BRIGHTNESS", labels, (settings.ev * 3).roundToInt() + 6, 6, 4) {
+                change(settings.copy(ev = (it - 6) / 3f))
             }
         } else {
-            slider1.contentDescription = "ISO"
-            slider1.max = ISO_STEPS.lastIndex
-            slider1.progress = ISO_STEPS.indexOf(manual.iso)
-            label1.text = "ISO ${manual.iso}"
-            onMove(slider1) {
-                label1.text = "ISO ${ISO_STEPS[it]}"
+            dial1.show("ISO", ISO_STEPS.map { "$it" }, ISO_STEPS.indexOf(manual.iso), HOME_ISO, 5) {
                 change(settings.copy(manual = settings.manual?.copy(iso = ISO_STEPS[it])))
             }
-            slider2.max = SHUTTER_STEPS.lastIndex
-            slider2.progress = SHUTTER_STEPS.indexOfFirst { it.second == manual.exposureNs }
-            label2.text = SHUTTER_STEPS[slider2.progress].first
-            onMove(slider2) {
-                label2.text = SHUTTER_STEPS[it].first
+            val at = SHUTTER_STEPS.indexOfFirst { it.second == manual.exposureNs }
+            dial2.show("SHUTTER", SHUTTER_STEPS.map { it.first }, at, HOME_SHUTTER, 5) {
                 change(settings.copy(manual = settings.manual?.copy(exposureNs = SHUTTER_STEPS[it].second)))
             }
         }
     }
 
-    private fun evLabel(ev: Float) = if (ev == 0f) "EV 0" else String.format(Locale.US, "EV %+.1f", ev)
+    private fun fraction(thirds: Int) = String.format(Locale.US, "%+.1f", thirds / 3f)
 
-    private fun onMove(bar: SeekBar, action: (Int) -> Unit) =
-        bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(s: SeekBar, progress: Int, fromUser: Boolean) {
-                if (fromUser) action(progress)
-            }
-
-            override fun onStartTrackingTouch(s: SeekBar) {}
-            override fun onStopTrackingTouch(s: SeekBar) {}
-        })
-
-    @SuppressLint("ClickableViewAccessibility")
+    @SuppressLint("ClickableViewAccessibility") // the zoom chips and shutter cover the same actions
     private fun setUpGestures() {
         val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(d: ScaleGestureDetector): Boolean {
@@ -230,10 +288,13 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
                 camera?.focusAt(e.x / preview.width, e.y / preview.height)
                 focusRing.animate().cancel()
                 focusRing.setBackgroundResource(R.drawable.focus_ring)
-                focusRing.x = preview.x + e.x - focusRing.width / 2f
-                focusRing.y = preview.y + e.y - focusRing.height / 2f
+                focusRing.x = e.x - focusRing.width / 2f
+                focusRing.y = e.y - focusRing.height / 2f
                 focusRing.alpha = 1f
+                focusRing.scaleX = 1.35f
+                focusRing.scaleY = 1.35f
                 focusRing.visibility = View.VISIBLE
+                focusRing.animate().scaleX(1f).scaleY(1f).setStartDelay(0).setDuration(160).start()
                 return true
             }
         })
@@ -245,20 +306,20 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
     }
 
     private fun zoomTo(value: Float) {
-        change(settings.copy(zoom = value.coerceIn(1f, 5f)))
-        zoomButtons.forEach { (zoom, button) ->
-            val on = kotlin.math.abs(zoom - settings.zoom) < .02f
-            button.setTextColor(if (on) Color.rgb(255, 200, 60) else Color.WHITE)
+        // Past 3x a crop of this sensor has too few pixels left to look like a photo.
+        change(settings.copy(zoom = value.coerceIn(1f, 3f)))
+        zoomChips.forEach { (zoom, chip) ->
+            chip.setTextColor(getColor(if (abs(zoom - settings.zoom) < .03f) R.color.accent else R.color.text))
         }
     }
 
     private fun change(new: CameraSettings) {
         settings = new
-        saved.edit().putInt("flash", new.flash.ordinal).putBoolean("dng", new.keepDng).apply()
+        saved.edit().putInt("flash", new.flash.ordinal).apply()
         camera?.update(new)
     }
 
-    /** Approximates the look live. Smearing and noise only exist in the saved photo. */
+    /** Approximates the look live. Softness and noise only exist in the saved photo. */
     private fun showLook(width: Int, height: Int) {
         val shader = RuntimeShader(PREVIEW_LOOK)
         shader.setFloatUniform("size", width.toFloat(), height.toFloat())
@@ -272,6 +333,7 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
         resumed = true
         orientation.enable()
         queue.listener = this
+        showNewestPhoto()
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             openCamera()
         } else if (!saved.getBoolean("asked", false)) {
@@ -305,7 +367,7 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
         info.setOnClickListener(null)
         info.isClickable = false
         try {
-            val c = camera ?: CameraController(this.applicationContext, this).also { camera = it }
+            val c = camera ?: CameraController(applicationContext, this).also { camera = it }
             c.update(settings)
             c.open(texture)
         } catch (e: Exception) {
@@ -319,22 +381,25 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
         if (keyCode != KeyEvent.KEYCODE_VOLUME_DOWN && keyCode != KeyEvent.KEYCODE_VOLUME_UP) {
             return super.onKeyDown(keyCode, event)
         }
-        if (event.repeatCount == 0) shutter()
+        if (event.repeatCount == 0) {
+            tick(shutter)
+            press()
+        }
         return true
     }
 
-    private fun shutter() {
+    private fun press() {
         when {
             secondsLeft > 0 -> cancelTimer()
             timerSeconds > 0 -> {
                 secondsLeft = timerSeconds
-                tick.run()
+                count.run()
             }
             else -> camera?.takePhoto(rotation)
         }
     }
 
-    private val tick = object : Runnable {
+    private val count = object : Runnable {
         override fun run() {
             if (secondsLeft == 0) {
                 countdown.visibility = View.GONE
@@ -343,33 +408,55 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
             }
             countdown.text = secondsLeft.toString()
             countdown.visibility = View.VISIBLE
+            countdown.scaleX = 1.3f
+            countdown.scaleY = 1.3f
+            countdown.animate().scaleX(1f).scaleY(1f).setDuration(250).start()
+            tick(countdown)
             secondsLeft--
             handler.postDelayed(this, 1000)
         }
     }
 
     private fun cancelTimer() {
-        handler.removeCallbacks(tick)
+        handler.removeCallbacks(count)
         secondsLeft = 0
         countdown.visibility = View.GONE
     }
 
     override fun onExposure(iso: Int, exposureNs: Long) {
         val seconds = exposureNs / 1e9
-        val shutter = if (seconds <= 0) "" else "  1/${(1 / seconds).roundToInt()}s"
-        info.text = "ISO $iso$shutter  ${(28 * settings.zoom).roundToInt()}mm"
+        val speed = if (seconds <= 0) "" else "1/${(1 / seconds).roundToInt()}  "
+        info.text = "${speed}ISO $iso  ${(28 * settings.zoom).roundToInt()}mm"
     }
 
     override fun onFocus(success: Boolean) {
         focusRing.setBackgroundResource(if (success) R.drawable.focus_ring_ok else R.drawable.focus_ring)
+        if (success) tick(focusRing)
         focusRing.animate().alpha(0f).setStartDelay(600).setDuration(300).start()
     }
 
+    /** The moment of the photo: a blink, a click, and a stand-in thumbnail straight away. */
     override fun onCaptured() {
-        sound.play(MediaActionSound.SHUTTER_CLICK)
-        preview.animate().alpha(.2f).setDuration(40).withEndAction {
-            preview.animate().alpha(1f).setDuration(120).start()
-        }.start()
+        if (sounds) sound.play(MediaActionSound.SHUTTER_CLICK)
+        blink.animate().cancel()
+        blink.alpha = 1f
+        blink.animate().alpha(0f).setStartDelay(50).setDuration(160).start()
+        val w = 168
+        if (preview.isAvailable) preview.getBitmap(w, w * 4 / 3)?.let { full ->
+            popThumbnail(Bitmap.createBitmap(full, 0, (full.height - w) / 2, w, w))
+        }
+    }
+
+    private fun popThumbnail(bitmap: Bitmap) {
+        lastPhoto.setImageBitmap(bitmap)
+        lastPhoto.scaleX = .7f
+        lastPhoto.scaleY = .7f
+        lastPhoto.animate().scaleX(1f).scaleY(1f).setDuration(220).start()
+    }
+
+    override fun onBusy(busy: Boolean) {
+        shutter.busy = busy
+        shutter.stateDescription = if (busy) "Saving, press again to queue another photo" else null
     }
 
     override fun onShotReady(file: File) = queue.enqueue(file)
@@ -377,52 +464,30 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
     override fun onError(message: String) = toast(message)
 
     override fun onQueueChanged(waiting: Int) {
-        queueText.text = when (waiting) {
-            0 -> savedMessage
-            1 -> "Developing 1 photo..."
-            else -> "Developing $waiting photos..."
+        status.text = when (waiting) {
+            0 -> ""
+            1 -> "Developing"
+            else -> "Developing $waiting"
         }
     }
 
-    override fun onPhotoSaved(uri: Uri, millis: Long) {
-        showLastPhoto(uri)
-        savedMessage = String.format(Locale.US, "Saved in %.1fs", millis / 1000f) // shown once the queue is empty
+    override fun onPhotoSaved(uri: Uri, millis: Long) = showThumbnail(uri)
+
+    override fun onPhotoFailed(message: String) = toast("A photo could not be processed: $message")
+
+    private fun showNewestPhoto() = thread {
+        val newest = Photos.all(applicationContext).firstOrNull()
+        handler.post { if (newest != null) showThumbnail(newest) else lastPhoto.setImageDrawable(null) }
     }
 
-    override fun onPhotoFailed(message: String) {
-        savedMessage = ""
-        toast("A photo could not be processed: $message")
-    }
-
-    // ---- Last photo ----
-
-    private fun findLastPhoto() {
-        val images = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-        contentResolver.query(
-            images, arrayOf(MediaStore.Images.Media._ID),
-            "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? AND ${MediaStore.Images.Media.MIME_TYPE} = ?",
-            arrayOf("Pictures/FZLook%", "image/jpeg"), "${MediaStore.Images.Media.DATE_ADDED} DESC"
-        )?.use { if (it.moveToFirst()) showLastPhoto(ContentUris.withAppendedId(images, it.getLong(0))) }
-    }
-
-    private fun showLastPhoto(uri: Uri) {
-        try {
-            lastPhoto.setImageBitmap(contentResolver.loadThumbnail(uri, Size(256, 256), null))
-            lastUri = uri
-        } catch (e: java.io.IOException) {
-            lastUri = null // deleted in the gallery
-        }
-    }
-
-    private fun openLastPhoto() {
-        val uri = lastUri ?: return
-        try {
-            startActivity(
-                Intent(Intent.ACTION_VIEW).setDataAndType(uri, "image/jpeg")
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            )
-        } catch (e: android.content.ActivityNotFoundException) {
-            toast("No gallery app found")
+    private fun showThumbnail(uri: Uri) {
+        thread {
+            val bitmap = try {
+                contentResolver.loadThumbnail(uri, Size(256, 256), null)
+            } catch (e: java.io.IOException) {
+                return@thread // deleted meanwhile
+            }
+            handler.post { if (!isDestroyed) lastPhoto.setImageBitmap(bitmap) }
         }
     }
 
@@ -432,19 +497,20 @@ class MainActivity : AppCompatActivity(), CameraController.Events, PhotoQueue.Li
 
     companion object {
         private val ISO_STEPS = listOf(100, 200, 400, 800, 1600, 3200)
+        private const val HOME_ISO = 0
 
         // The FZ55 goes to 30 s; this phone's RAW stops near 1/7 s.
         private val SHUTTER_STEPS = listOf(2000, 1000, 500, 250, 125, 60, 30, 15, 8)
-            .map { "1/${it}s" to 1_000_000_000L / it }
-        private const val DEFAULT_SHUTTER = 4
+            .map { "1/$it" to 1_000_000_000L / it }
+        private const val HOME_SHUTTER = 4
 
-        /** Same curve, saturation, shadow tint and falloff as fzengine.cpp. */
+        /** The phone's preview already has contrast, so this adds only part of the engine's curve. */
         private const val PREVIEW_LOOK = """
             uniform shader content;
             uniform float2 size;
             half4 main(float2 p) {
                 float3 c = float3(content.eval(p).rgb);
-                c = clamp((c * 0.62 + c * c * (3.0 - 2.0 * c) * 0.38) * 1.03, 0.0, 1.0);
+                c = clamp((c * 0.7 + c * c * (3.0 - 2.0 * c) * 0.3) * 1.03, 0.0, 1.0);
                 float y = dot(c, float3(0.299, 0.587, 0.114));
                 c = y + (c - y) * 1.12;
                 float dark = max(0.0, 1.0 - y / 0.43);

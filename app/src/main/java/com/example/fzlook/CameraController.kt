@@ -48,7 +48,9 @@ data class CameraSettings(
     val manual: Manual? = null,
     val ev: Float = 0f,
     val zoom: Float = 1f, // 1 = the FZ55's 28 mm
-    val keepDng: Boolean = true
+    val keepDng: Boolean = true,
+    val dateStamp: Boolean = false,
+    val compare: Boolean = false // also save a version made from one frame
 )
 
 /**
@@ -60,12 +62,19 @@ class CameraController(private val context: Context, private val events: Events)
         fun onExposure(iso: Int, exposureNs: Long)
         fun onFocus(success: Boolean)
         fun onCaptured()
+        fun onBusy(busy: Boolean)
         fun onShotReady(file: File)
         fun onError(message: String)
     }
 
-    /** What was asked for when the shutter was pressed. */
-    private class Order(val settings: CameraSettings, val rotation: Int, val takenAt: Long)
+    /** What was asked for when the shutter was pressed, and the frames that have arrived. */
+    private class Order(val settings: CameraSettings, val rotation: Int, val takenAt: Long) {
+        var expected = 0
+        var lost = 0
+        var meteredIso = 0
+        var meteredNs = 0L
+        val frames = ArrayList<Pair<Image, TotalCaptureResult>>()
+    }
 
     private val manager = context.getSystemService(CameraManager::class.java)
     private val id = manager.cameraIdList.first {
@@ -97,8 +106,11 @@ class CameraController(private val context: Context, private val events: Events)
     private var awaitingFocus = false
     private val images = HashMap<Long, Image>()
     private val results = HashMap<Long, TotalCaptureResult>()
-    private var arriving = 0 // ordered, but image or metadata not here yet
-    private var saving = 0
+    private var current: Order? = null // frames still arriving
+    private var saving = false
+    private var waitingPress: Order? = null // pressed again while busy
+    private var lastIso = 0
+    private var lastNs = 0L
     private var frame = 0
     private var precapture: Precapture? = null
 
@@ -127,13 +139,18 @@ class CameraController(private val context: Context, private val events: Events)
 
     fun takePhoto(rotation: Int) = handler.post {
         if (session == null) return@post
-        if (precapture != null || arriving + saving >= MAX_SHOTS) {
-            report("Still saving the last photos")
-            return@post
-        }
         val order = Order(settings, rotation, System.currentTimeMillis())
+        // One burst fills the camera's memory. A second press waits its turn.
+        if (busy()) waitingPress = order else begin(order)
+    }
+
+    private fun busy() = precapture != null || current != null || saving
+
+    private fun begin(order: Order) {
+        main.post { events.onBusy(true) }
+        val settings = order.settings
         if (settings.flash == Flash.OFF || settings.manual != null) {
-            capture(order)
+            capture(order, flash = settings.flash == Flash.ON)
         } else {
             // Let the phone fire its metering flash first, or flash shots come out wrong.
             precapture = Precapture(order, SystemClock.uptimeMillis())
@@ -219,7 +236,7 @@ class CameraController(private val context: Context, private val events: Events)
         val texture = wanted ?: return@guarded
         texture.setDefaultBufferSize(PREVIEW_WIDTH, PREVIEW_HEIGHT)
         val preview = Surface(texture).also { previewSurface = it }
-        val raw = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, MAX_SHOTS + 1)
+        val raw = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, MAX_FRAMES + 1)
         reader = raw
         raw.setOnImageAvailableListener({ source ->
             val image = source.acquireNextImage()
@@ -248,7 +265,7 @@ class CameraController(private val context: Context, private val events: Events)
 
     private fun closeWhenIdle(deadline: Long) {
         if (wanted != null) return // reopened in the meantime
-        if ((arriving > 0 || precapture != null) && SystemClock.uptimeMillis() < deadline) {
+        if ((current != null || precapture != null || waitingPress != null) && SystemClock.uptimeMillis() < deadline) {
             handler.postDelayed({ closeWhenIdle(deadline) }, 50)
         } else {
             shut()
@@ -260,14 +277,20 @@ class CameraController(private val context: Context, private val events: Events)
         focusRegion = null
         awaitingFocus = false
         precapture = null
+        lastIso = 0
         session = null
         device?.close()
         device = null
         images.values.forEach { it.close() }
         images.clear()
         results.clear()
-        if (arriving > 0) report("The last photo was not captured")
-        arriving = 0
+        current?.let { order ->
+            order.frames.forEach { it.first.close() }
+            report("The last photo was not captured")
+        }
+        current = null
+        waitingPress = null
+        if (!saving) main.post { events.onBusy(false) }
         previewSurface?.release()
         previewSurface = null
         // Queued behind any save still reading from this reader's images.
@@ -339,47 +362,72 @@ class CameraController(private val context: Context, private val events: Events)
                 val done = p.seen && state != CameraMetadata.CONTROL_AE_STATE_PRECAPTURE
                 if (done || (!p.seen && waited > 600) || waited > 2500) {
                     precapture = null
-                    capture(p.order)
+                    capture(p.order, flash = p.order.settings.flash == Flash.ON ||
+                        state == CameraMetadata.CONTROL_AE_STATE_FLASH_REQUIRED)
                 }
             }
+            val iso = result[CaptureResult.SENSOR_SENSITIVITY] ?: return
+            val time = result[CaptureResult.SENSOR_EXPOSURE_TIME] ?: return
+            if (precapture == null) { // the metering flash would spoil these
+                lastIso = iso
+                lastNs = time
+            }
             if (++frame % 10 == 0) {
-                val iso = result[CaptureResult.SENSOR_SENSITIVITY]
-                val time = result[CaptureResult.SENSOR_EXPOSURE_TIME]
-                if (iso != null && time != null) {
-                    val shown = settings.manual?.iso ?: ColorMath.virtualIso(iso, time / 1e9, false).roundToInt()
-                    main.post { events.onExposure(shown, time) }
-                }
+                val shown = settings.manual?.iso ?: ColorMath.virtualIso(iso, time / 1e9, false).roundToInt()
+                main.post { events.onExposure(shown, time) }
             }
         }
     }
 
-    private fun capture(order: Order) = guarded {
-        val s = session ?: return@guarded
+    private fun capture(order: Order, flash: Boolean) = guarded {
+        val s = session
+        val metered = lastIso > 0 && lastNs > 0
+        if (s == null) return@guarded finished()
+        order.meteredIso = lastIso
+        order.meteredNs = lastNs
         // No zoom here: RAW is always the full sensor, and the look engine does the crop.
         val request = device!!.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
             addTarget(reader!!.surface)
             applySettings(this, order.settings, still = true)
             setTag(order)
-        }.build()
-        s.capture(request, stillCallback, handler)
-        arriving++
+        }
+        // The flash fires once, so a flash photo is a single frame.
+        var count = if (flash || !metered) 1 else 6
+        if (!flash && metered && order.settings.manual == null) {
+            val plan = ColorMath.planBurst(lastIso, lastNs, isoRange.lower, isoRange.upper, timeRange.lower)
+            request.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            request.set(CaptureRequest.SENSOR_SENSITIVITY, plan.iso)
+            request.set(CaptureRequest.SENSOR_EXPOSURE_TIME, plan.exposureNs)
+            count = plan.frames
+        }
+        order.expected = count
+        current = order
+        try {
+            s.captureBurst(List(count) { request.build() }, stillCallback, handler)
+        } catch (e: Exception) {
+            current = null
+            finished()
+            throw e
+        }
         main.post { events.onCaptured() }
     }
 
     private val stillCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
-            val timestamp = result[CaptureResult.SENSOR_TIMESTAMP] ?: return lost()
+            val timestamp = result[CaptureResult.SENSOR_TIMESTAMP] ?: return lost(r)
             results[timestamp] = result
             pair(timestamp)
         }
 
-        override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, f: CaptureFailure) = lost()
+        override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, f: CaptureFailure) = lost(r)
 
-        override fun onCaptureBufferLost(s: CameraCaptureSession, r: CaptureRequest, t: Surface, frame: Long) = lost()
+        override fun onCaptureBufferLost(s: CameraCaptureSession, r: CaptureRequest, t: Surface, frame: Long) = lost(r)
 
-        private fun lost() {
-            if (arriving > 0) arriving--
-            report("The photo was not captured. Try again.")
+        private fun lost(r: CaptureRequest) {
+            val order = r.tag as Order
+            if (order !== current) return
+            order.lost++
+            saveIfComplete(order)
         }
     }
 
@@ -389,26 +437,76 @@ class CameraController(private val context: Context, private val events: Events)
         if (timestamp !in images || timestamp !in results) return
         val image = images.remove(timestamp)!!
         val result = results.remove(timestamp)!!
-        arriving--
-        saving++
+        val order = result.request.tag as Order
+        if (order !== current) return image.close()
+        order.frames += image to result
+        saveIfComplete(order)
+    }
+
+    private fun saveIfComplete(order: Order) {
+        if (order.frames.size + order.lost < order.expected) return
+        current = null
+        if (order.frames.isEmpty()) {
+            report("The photo was not captured. Try again.")
+            return finished()
+        }
+        saving = true
         saver.execute {
             try {
-                image.use { save(it, result) }
-            } catch (e: Throwable) {
+                save(order)
+            } catch (e: Throwable) { // includes OutOfMemoryError
                 Log.e(TAG, "saving failed", e)
                 report("Could not save the photo: ${e.message}")
             } finally {
-                handler.post { saving-- }
+                order.frames.forEach { it.first.close() }
+                handler.post {
+                    saving = false
+                    finished()
+                }
             }
         }
     }
 
-    private fun save(image: Image, result: TotalCaptureResult) {
-        val order = result.request.tag as Order
+    /** Ready for the next photo: takes it right away if the shutter was pressed meanwhile. */
+    private fun finished() {
+        val next = waitingPress
+        waitingPress = null
+        if (next != null && session != null) begin(next) else main.post { events.onBusy(false) }
+    }
+
+    private fun save(order: Order) {
         val name = "FZ_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(order.takenAt))
-        val file = PhotoQueue.get(context).fileFor(name)
-        describe(name, image, result, order).writeTo(file)
+        val queue = PhotoQueue.get(context)
+        val (first, firstResult) = order.frames[0]
+        val levels = levels(firstResult)
+        var reference = 0
+        val shot = if (order.frames.size == 1) {
+            describe(name, first, firstResult, order, levels, copyPixels(first))
+        } else {
+            val out = ByteBuffer.allocateDirect(first.width * first.height * 2).order(ByteOrder.nativeOrder())
+            val merged = Engine.merge(
+                Array(order.frames.size) { order.frames[it].first.planes[0].buffer },
+                first.width, first.height, first.planes[0].rowStride / 2,
+                levels.black, levels.white, levels.noiseS, levels.noiseO, out
+            )
+            reference = merged[0].toInt()
+            Log.i(TAG, "merged ${order.frames.size} frames, ${merged[1]} agreed")
+            val cleaner = Levels(
+                levels.black * Engine.MERGED_SCALE, levels.white * Engine.MERGED_SCALE,
+                levels.noiseS / merged[1], levels.noiseO / merged[1]
+            )
+            describe(name, first, order.frames[reference].second, order, cleaner, out)
+        }
+        val file = queue.fileFor(name)
+        shot.writeTo(file)
         main.post { events.onShotReady(file) }
+
+        val (image, result) = order.frames[reference]
+        if (order.settings.compare && order.frames.size > 1) {
+            val single = queue.fileFor("${name}_single")
+            describe("${name}_single", image, result, order, levels, copyPixels(image)).writeTo(single)
+            main.post { events.onShotReady(single) }
+        }
         if (order.settings.keepDng) {
             try {
                 PhotoQueue.publish(context.contentResolver, "$name.dng", "image/x-adobe-dng", order.takenAt) { out ->
@@ -424,7 +522,21 @@ class CameraController(private val context: Context, private val events: Events)
         }
     }
 
-    private fun describe(name: String, image: Image, result: TotalCaptureResult, order: Order): Shot {
+    private class Levels(val black: Float, val white: Float, val noiseS: Float, val noiseO: Float)
+
+    private fun levels(result: TotalCaptureResult): Levels {
+        val noise = result[CaptureResult.SENSOR_NOISE_PROFILE]?.firstOrNull()
+        return Levels(
+            result[CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL]?.average()?.toFloat()
+                ?: chars[CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN]!!.getOffsetForIndex(0, 0).toFloat(),
+            (chars[CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL] ?: 1023).toFloat(),
+            noise?.first?.toFloat() ?: 0f, noise?.second?.toFloat() ?: 0f
+        )
+    }
+
+    private fun describe(
+        name: String, image: Image, result: TotalCaptureResult, order: Order, levels: Levels, raw: ByteBuffer
+    ): Shot {
         val s = order.settings
         val iso = result[CaptureResult.SENSOR_SENSITIVITY] ?: 100
         val time = result[CaptureResult.SENSOR_EXPOSURE_TIME] ?: 0L
@@ -437,20 +549,22 @@ class CameraController(private val context: Context, private val events: Events)
             chars[CameraCharacteristics.SENSOR_FORWARD_MATRIX1]!!.toArray(),
             chars[CameraCharacteristics.SENSOR_FORWARD_MATRIX2]!!.toArray()
         )
-        val noise = result[CaptureResult.SENSOR_NOISE_PROFILE]?.firstOrNull()
-        val black = result[CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL]?.average()?.toFloat()
-            ?: chars[CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN]!!.getOffsetForIndex(0, 0).toFloat()
-        val lookIso = s.manual?.iso?.toFloat() ?: ColorMath.virtualIso(iso, time / 1e9, flash)
+        // Burst frames are darker on purpose, so the look follows what the phone metered.
+        val lookIso = s.manual?.iso?.toFloat() ?: if (flash || order.meteredIso == 0) {
+            ColorMath.virtualIso(iso, time / 1e9, flash)
+        } else {
+            ColorMath.virtualIso(order.meteredIso, order.meteredNs / 1e9, false)
+        }
         // Manual keeps the brightness the settings imply, even where the phone could not
         // reach them exactly. Auto (0) lets the engine choose.
         val exposure = s.manual?.let {
             MANUAL_GAIN * ((it.iso / ColorMath.LENS_RATIO * it.exposureNs) / (iso.toDouble() * time)).toFloat()
         } ?: 0f
         val params = floatArrayOf(
-            black, (chars[CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL] ?: 1023).toFloat(),
+            levels.black, levels.white,
             (neutral[1] / neutral[0]).toFloat(), 1f, (neutral[1] / neutral[2]).toFloat(),
             *matrix,
-            noise?.first?.toFloat() ?: 0f, noise?.second?.toFloat() ?: 0f,
+            levels.noiseS, levels.noiseO,
             lookIso, exposure, if (s.manual == null) s.ev else 0f, s.zoom,
             (order.takenAt % 1_000_000).toFloat()
         )
@@ -463,7 +577,7 @@ class CameraController(private val context: Context, private val events: Events)
         }
         return Shot(
             name, image.width, image.height, cfa, params, exifOrientation(order.rotation), order.takenAt,
-            iso, time, (FZ_WIDE_MM * s.zoom).roundToInt(), flash, copyPixels(image)
+            iso, time, (FZ_WIDE_MM * s.zoom).roundToInt(), flash, s.dateStamp, raw
         )
     }
 
@@ -507,8 +621,36 @@ class CameraController(private val context: Context, private val events: Events)
     }
 
     companion object {
+        /** Lists cameras and Samsung photo modes, including ones the phone does not advertise. */
+        fun describePhone(context: Context): String = buildString {
+            val manager = context.getSystemService(CameraManager::class.java)
+            val listed = manager.cameraIdList.toSet()
+            val names = mapOf(0 to "auto", 1 to "face retouch", 2 to "bokeh", 3 to "HDR", 4 to "night")
+            appendLine("Samsung photo modes open to this app:")
+            for (id in listed) {
+                val modes = try {
+                    manager.getCameraExtensionCharacteristics(id).supportedExtensions.map { names[it] ?: "mode $it" }
+                } catch (e: Exception) {
+                    listOf("could not check (${e.javaClass.simpleName})")
+                }
+                appendLine("  camera $id: ${modes.ifEmpty { listOf("none") }.joinToString()}")
+            }
+            appendLine().appendLine("Cameras:")
+            for (id in (0..199).map(Int::toString)) {
+                val c = try {
+                    manager.getCameraCharacteristics(id)
+                } catch (e: Exception) {
+                    continue // no such camera
+                }
+                val lens = c[CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS]?.joinToString()
+                val size = c[CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE]
+                val side = if (c[CameraCharacteristics.LENS_FACING] == CameraMetadata.LENS_FACING_BACK) "back" else "front"
+                appendLine("  $id${if (id in listed) "" else " (HIDDEN)"}: $side, $lens mm, sensor $size")
+            }
+        }
+
         private const val TAG = "CameraController"
-        private const val MAX_SHOTS = 3
+        private const val MAX_FRAMES = 8
         private const val PREVIEW_WIDTH = 1440
         private const val PREVIEW_HEIGHT = 1080
         private const val FZ_WIDE_MM = 28f

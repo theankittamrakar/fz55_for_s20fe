@@ -6,9 +6,10 @@
 
     <application
         android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
         android:label="FZ Look"
         android:largeHeap="true"
-        android:theme="@style/Theme.AppCompat.NoActionBar">
+        android:theme="@style/App">
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -19,5 +20,9 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".GalleryActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:label="Photos" />
     </application>
 </manifest>

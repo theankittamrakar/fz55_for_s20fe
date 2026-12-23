@@ -1,7 +1,10 @@
 // Desktop front end for the look engine. See tools/render.py.
+// A RAW file holding several frames in a row is treated as a burst and merged first.
 // usage: fzcli in.raw16 params.txt out.ppm [name=value ...]
 #include "../app/src/main/cpp/fzengine.h"
+#include "../app/src/main/cpp/merge.h"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,12 +25,30 @@ int main(int argc, char** argv) {
     for (float& m : r.camToSrgb) params >> m;
     params >> r.noiseS >> r.noiseO >> L.iso;
     if (!params) { std::cerr << "bad params file\n"; return 1; }
-    std::vector<uint16_t> data(size_t(r.width) * r.height);
-    std::ifstream in(argv[1], std::ios::binary);
-    if (!in.read(reinterpret_cast<char*>(data.data()), std::streamsize(data.size() * 2))) { std::cerr << "short raw file\n"; return 1; }
+    const size_t frame = size_t(r.width) * r.height;
+    std::ifstream in(argv[1], std::ios::binary | std::ios::ate);
+    const size_t frames = size_t(in.tellg()) / 2 / frame;
+    if (!frames) { std::cerr << "short raw file\n"; return 1; }
+    std::vector<uint16_t> data(frame * frames);
+    in.seekg(0);
+    in.read(reinterpret_cast<char*>(data.data()), std::streamsize(data.size() * 2));
+    if (frames > 1) {
+        fz::Burst b;
+        b.width = b.stride = r.width; b.height = r.height;
+        b.black = r.black; b.white = r.white; b.noiseS = r.noiseS; b.noiseO = r.noiseO;
+        for (size_t i = 0; i < frames; i++) b.frames.push_back(&data[i * frame]);
+        std::vector<uint16_t> merged(frame);
+        const auto start = std::chrono::steady_clock::now();
+        const fz::Merged m = fz::merge(b, merged.data());
+        std::fprintf(stderr, "merged %zu frames, reference %d, %.1f agreed, %.2fs\n", frames, m.reference, m.frames,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        data.swap(merged);
+        r.black *= fz::kMergedScale; r.white *= fz::kMergedScale;
+        r.noiseS /= m.frames; r.noiseO /= m.frames;
+    }
     r.data = data.data();
     std::map<std::string, float*> knobs = {
-        {"iso", &L.iso}, {"ev", &L.ev}, {"zoom", &L.zoom}, {"exposure", &L.exposure}, {"fov", &L.fovScale}, {"blurCentre", &L.lensBlurCentre},
+        {"iso", &L.iso}, {"ev", &L.ev}, {"target", &L.target}, {"local", &L.localTone}, {"contrast", &L.contrast}, {"maxBlack", &L.maxBlack}, {"zoom", &L.zoom}, {"exposure", &L.exposure}, {"fov", &L.fovScale}, {"blurCentre", &L.lensBlurCentre},
         {"blurCorner", &L.lensBlurCorner}, {"fringe", &L.fringe}, {"falloff", &L.falloff},
         {"shot", &L.shotNoise100}, {"read", &L.readNoise100}, {"nr", &L.nrStrength}, {"leak", &L.nrLeak},
         {"isopow", &L.nrIsoPower}, {"specks", &L.speckPartners}, {"softness", &L.softness}, {"sharpen", &L.sharpen}, {"saturation", &L.saturation}, {"shadowCb", &L.shadowCb}, {"shadowCr", &L.shadowCr}};

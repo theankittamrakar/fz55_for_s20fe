@@ -21,6 +21,7 @@ class Shot(
     val exposureNs: Long,
     val equivalentMm: Int,
     val flash: Boolean,
+    val dateStamp: Boolean,
     val raw: ByteBuffer // direct, native byte order, no row padding
 ) {
     fun writeTo(file: File) {
@@ -40,6 +41,7 @@ class Shot(
             out.writeLong(exposureNs)
             out.writeInt(equivalentMm)
             out.writeBoolean(flash)
+            out.writeBoolean(dateStamp)
             out.flush()
             val pixels = raw.duplicate().apply { rewind() }
             while (pixels.hasRemaining()) stream.channel.write(pixels)
@@ -49,12 +51,13 @@ class Shot(
     }
 
     companion object {
-        private const val VERSION = 1
+        private const val VERSION = 2
 
         fun readFrom(file: File): Shot = file.inputStream().use { stream ->
             // Unbuffered on purpose: the pixels are read from the same stream afterwards.
             val input = DataInputStream(stream)
-            if (input.readInt() != VERSION) throw IOException("unknown photo data version")
+            val version = input.readInt()
+            if (version !in 1..VERSION) throw IOException("unknown photo data version")
             val name = input.readUTF()
             val width = input.readInt()
             val height = input.readInt()
@@ -66,11 +69,12 @@ class Shot(
             val exposure = input.readLong()
             val mm = input.readInt()
             val flash = input.readBoolean()
+            val dateStamp = version >= 2 && input.readBoolean()
             val raw = ByteBuffer.allocateDirect(width * height * 2).order(ByteOrder.nativeOrder())
             val channel = Channels.newChannel(stream)
             while (raw.hasRemaining()) if (channel.read(raw) < 0) throw IOException("photo data is cut short")
             raw.rewind()
-            Shot(name, width, height, cfa, params, orientation, takenAt, iso, exposure, mm, flash, raw)
+            Shot(name, width, height, cfa, params, orientation, takenAt, iso, exposure, mm, flash, dateStamp, raw)
         }
     }
 }

@@ -1,35 +1,54 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Option" parent="Widget.AppCompat.Button.Borderless">
-        <item name="android:layout_width">0dp</item>
+    <color name="body">#111214</color>
+    <color name="panel">#1C1D20</color>
+    <color name="line">#33FFFFFF</color>
+    <color name="text">#F2F0EA</color>
+    <color name="dim">#A8A59C</color>
+    <color name="accent">#FFB81C</color>
+
+    <style name="App" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">@color/body</item>
+        <item name="android:statusBarColor">@color/body</item>
+        <item name="android:navigationBarColor">@color/body</item>
+        <item name="colorAccent">@color/accent</item>
+    </style>
+    <style name="IconButton">
+        <item name="android:layout_width">52dp</item>
+        <item name="android:layout_height">52dp</item>
+        <item name="android:background">?attr/selectableItemBackgroundBorderless</item>
+        <item name="android:scaleType">center</item>
+        <item name="tint">@color/text</item>
+    </style>
+    <style name="Tab">
+        <item name="android:layout_width">wrap_content</item>
         <item name="android:layout_height">48dp</item>
-        <item name="android:layout_weight">1</item>
-        <item name="android:padding">0dp</item>
-        <item name="android:textAllCaps">false</item>
+        <item name="android:background">?attr/selectableItemBackgroundBorderless</item>
+        <item name="android:clickable">true</item>
+        <item name="android:focusable">true</item>
+        <item name="android:gravity">center</item>
+        <item name="android:letterSpacing">0.08</item>
+        <item name="android:paddingStart">18dp</item>
+        <item name="android:paddingEnd">18dp</item>
+        <item name="android:textColor">@color/dim</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:textStyle">bold</item>
+    </style>
+    <style name="ZoomChip">
+        <item name="android:layout_width">48dp</item>
+        <item name="android:layout_height">48dp</item>
+        <item name="android:clickable">true</item>
+        <item name="android:focusable">true</item>
+        <item name="android:gravity">center</item>
         <item name="android:textColor">#FFFFFF</item>
         <item name="android:textSize">13sp</item>
+        <item name="android:textStyle">bold</item>
     </style>
-    <style name="Zoom" parent="Option">
-        <item name="android:layout_width">88dp</item>
-        <item name="android:layout_weight">0</item>
-    </style>
-    <style name="SliderRow">
+    <style name="Setting">
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">wrap_content</item>
-        <item name="android:gravity">center_vertical</item>
-        <item name="android:orientation">horizontal</item>
-        <item name="android:paddingStart">16dp</item>
-        <item name="android:paddingEnd">8dp</item>
-    </style>
-    <style name="SliderLabel">
-        <item name="android:layout_width">72dp</item>
-        <item name="android:layout_height">wrap_content</item>
-        <item name="android:textColor">#FFFFFF</item>
-        <item name="android:textSize">13sp</item>
-    </style>
-    <style name="Slider" parent="Widget.AppCompat.SeekBar">
-        <item name="android:layout_width">0dp</item>
-        <item name="android:layout_height">48dp</item>
-        <item name="android:layout_weight">1</item>
+        <item name="android:minHeight">56dp</item>
+        <item name="android:textColor">@color/text</item>
+        <item name="android:textSize">16sp</item>
     </style>
 </resources>

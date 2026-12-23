@@ -2,22 +2,14 @@
 
 #include <algorithm>
 #include <cmath>
-#include <functional>
-#include <thread>
 #include <vector>
+
+#include "parallel.h"
 
 namespace fz {
 namespace {
 
 using Plane = std::vector<float>;
-
-void parallelRows(int rows, const std::function<void(int, int)>& work) {
-    const int n = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
-    std::vector<std::thread> pool;
-    for (int t = 0; t < n; t++)
-        pool.emplace_back(work, int(int64_t(rows) * t / n), int(int64_t(rows) * (t + 1) / n));
-    for (auto& t : pool) t.join();
-}
 
 inline float clamp01(float v) { return std::min(1.f, std::max(0.f, v)); }
 // Mirror without repeating the edge, which keeps the CFA phase intact.
@@ -73,6 +65,70 @@ Plane normalise(const Raw& r) {
         }
     });
     return m;
+}
+
+// Smooths the phone's own noise in the RAW mosaic. Each 2x2 block is averaged with blocks
+// whose neighbourhood has the same colour and brightness, judged against the known noise.
+// share: 0 leaves the picture alone, 1 smooths fully.
+void quieten(Plane& m, int w, int h, const Raw& r, float share) {
+    const int gw = w / 2, gh = h / 2;
+    const size_t cells = size_t(gw) * gh;
+    Plane plane[4], guide[4];
+    float wb[4];
+    for (int k = 0; k < 4; k++) { plane[k].resize(cells); guide[k].resize(cells); wb[k] = r.wb[r.cfa[k]]; }
+    parallelRows(gh, [&](int y0, int y1) {
+        for (int y = y0; y < y1; y++) for (int x = 0; x < gw; x++) for (int k = 0; k < 4; k++)
+            plane[k][size_t(y) * gw + x] = m[size_t(2 * y + k / 2) * w + 2 * x + k % 2];
+    });
+    parallelRows(gh, [&](int y0, int y1) {
+        for (int k = 0; k < 4; k++) for (int y = y0; y < y1; y++) {
+            const float* rows[3];
+            for (int j = 0; j < 3; j++) rows[j] = &plane[k][size_t(mirror(y + j - 1, gh)) * gw];
+            for (int x = 0; x < gw; x++) {
+                const int a = mirror(x - 1, gw), b = mirror(x + 1, gw);
+                float s = 0;
+                for (const float* q : rows) s += q[a] + q[x] + q[b];
+                guide[k][size_t(y) * gw + x] = s / 9;
+            }
+        }
+    });
+    parallelRows(gh, [&](int y0, int y1) {
+        std::vector<float> weight(gw), sum[4], tolerance[4];
+        for (int k = 0; k < 4; k++) { sum[k].resize(gw); tolerance[k].resize(gw); }
+        for (int y = y0; y < y1; y++) {
+            const size_t row = size_t(y) * gw;
+            for (int x = 0; x < gw; x++) weight[x] = 1;
+            for (int k = 0; k < 4; k++) for (int x = 0; x < gw; x++) {
+                sum[k][x] = plane[k][row + x];
+                // Variance of the difference of two 9-sample averages, with room for three sigma.
+                const float v = (r.noiseS * std::max(0.f, guide[k][row + x]) * wb[k] + r.noiseO * wb[k] * wb[k]) * 2 / 9;
+                tolerance[k][x] = 1 / (4 * 3 * v + 1e-9f);
+            }
+            for (int dy = -3; dy <= 3; dy++) {
+                const size_t other = size_t(mirror(y + dy, gh)) * gw;
+                for (int dx = -3; dx <= 3; dx++) {
+                    if (!dx && !dy) continue;
+                    const int from = std::max(0, -dx), to = std::min(gw, gw - dx);
+                    const float *g0 = &guide[0][row], *g1 = &guide[1][row], *g2 = &guide[2][row], *g3 = &guide[3][row];
+                    const float *o0 = &guide[0][other] + dx, *o1 = &guide[1][other] + dx, *o2 = &guide[2][other] + dx, *o3 = &guide[3][other] + dx;
+                    const float *p0 = &plane[0][other] + dx, *p1 = &plane[1][other] + dx, *p2 = &plane[2][other] + dx, *p3 = &plane[3][other] + dx;
+                    const float *t0 = tolerance[0].data(), *t1 = tolerance[1].data(), *t2 = tolerance[2].data(), *t3 = tolerance[3].data();
+                    float *s0 = sum[0].data(), *s1 = sum[1].data(), *s2 = sum[2].data(), *s3 = sum[3].data(), *n = weight.data();
+                    #pragma GCC ivdep
+                    for (int x = from; x < to; x++) {
+                        const float a = g0[x] - o0[x], b = g1[x] - o1[x], c = g2[x] - o2[x], d = g3[x] - o3[x];
+                        const float q = a * a * t0[x] + b * b * t1[x] + c * c * t2[x] + d * d * t3[x];
+                        const float k = 1 / (1 + q * q * q * q);
+                        s0[x] += k * p0[x]; s1[x] += k * p1[x]; s2[x] += k * p2[x]; s3[x] += k * p3[x]; n[x] += k;
+                    }
+                }
+            }
+            for (int k = 0; k < 4; k++) {
+                float* o = &m[size_t(2 * y + k / 2) * w + k % 2];
+                for (int x = 0; x < gw; x++) o[2 * x] += share * (sum[k][x] / weight[x] - o[2 * x]);
+            }
+        }
+    });
 }
 
 float sampleCubic(const Plane& p, int w, int h, float x, float y) {
@@ -139,26 +195,117 @@ void lensBlur(Plane& p, int w, int h, float centre, float corner) {
     pass(tmp, p, false);
 }
 
-// Contrasty compact-camera curve on linear light: deep blacks, quick highlight clip.
-float tone(float x) {
-    x = std::max(0.f, x - .0025f);
+// Contrasty compact-camera curve on linear light, starting from the given black point.
+float tone(float x, float black, float contrast) {
+    x = std::max(0.f, x - black) / (1 - black);
     const float g = x <= .0031308f ? 12.92f * x : 1.055f * std::pow(x, 1 / 2.4f) - .055f;
     const float v = clamp01(g);
     const float s = v * v * (3 - 2 * v);
-    return clamp01((v * .62f + s * .38f) * 1.03f);
+    return clamp01((v * (1 - contrast) + s * contrast) * 1.02f);
 }
 
-float autoExposure(const Plane rgb[3], const float* m) {
-    // Log-average brightness, centre weighted at source resolution by simple striding.
-    double sum = 0; size_t n = 0;
-    for (size_t i = 0; i < rgb[0].size(); i += 97) {
-        const float y = .2126f * (m[0] * rgb[0][i] + m[1] * rgb[1][i] + m[2] * rgb[2][i]) +
-                        .7152f * (m[3] * rgb[0][i] + m[4] * rgb[1][i] + m[5] * rgb[2][i]) +
-                        .0722f * (m[6] * rgb[0][i] + m[7] * rgb[1][i] + m[8] * rgb[2][i]);
-        sum += std::log(std::max(y, 0.f) + .002f); n++;
+// Straight up to the knee, then bends so light up to about 3x white still shows some detail.
+inline float shoulder(float v) {
+    constexpr float knee = .55f;
+    return v <= knee ? v : knee + (1 - knee) * (1 - std::exp(-(v - knee) / (1 - knee)));
+}
+
+void boxBlur(Plane& p, int w, int h, int r) {
+    Plane t(p.size());
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+        float s = 0; int n = 0;
+        for (int i = std::max(0, x - r); i <= std::min(w - 1, x + r); i++, n++) s += p[size_t(y) * w + i];
+        t[size_t(y) * w + x] = s / n;
     }
-    const float mean = float(std::exp(sum / std::max<size_t>(n, 1)));
-    return std::min(8.f, std::max(.5f, .16f / mean));
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+        float s = 0; int n = 0;
+        for (int j = std::max(0, y - r); j <= std::min(h - 1, y + r); j++, n++) s += t[size_t(j) * w + x];
+        p[size_t(y) * w + x] = s / n;
+    }
+}
+
+// Sets brightness on the developed linear picture and returns the black point to use.
+// Large dark areas are lifted and large bright ones held back, a little. The guided filter
+// (He et al. 2010) keeps the change from bleeding across edges, which would show as halos.
+float setBrightness(Plane img[3], int W, int H, const float* M, const Look& L, float& gain) {
+    float k[3];
+    for (int c = 0; c < 3; c++) k[c] = .2126f * M[c] + .7152f * M[3 + c] + .0722f * M[6 + c];
+    auto light = [&](size_t i) { return std::max(1e-5f, k[0] * img[0][i] + k[1] * img[1][i] + k[2] * img[2][i]); };
+
+    constexpr int STEP = 16;
+    const int w = W / STEP, h = H / STEP;
+    const size_t n = size_t(w) * h;
+    Plane mean(n);  // average light per cell, in stops
+    parallelRows(h, [&](int y0, int y1) {
+        for (int y = y0; y < y1; y++) for (int x = 0; x < w; x++) {
+            float s = 0;
+            for (int j = 2; j < STEP; j += 4) for (int i = 2; i < STEP; i += 4)
+                s += light(size_t(y * STEP + j) * W + x * STEP + i);
+            mean[size_t(y) * w + x] = std::log2(s / 16 + 1e-4f);
+        }
+    });
+    if (L.exposure > 0) {
+        gain = L.exposure;
+    } else {
+        // Centre-weighted average in stops, so one lamp cannot darken the whole picture.
+        double sum = 0, weights = 0;
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+            const float dx = 2.f * x / w - 1, dy = 2.f * y / h - 1;
+            const float a = 1.4f - .5f * (dx * dx + dy * dy);
+            sum += a * mean[size_t(y) * w + x]; weights += a;
+        }
+        gain = std::min(24.f, std::max(.4f, L.target / float(std::exp2(sum / weights))));
+    }
+    gain *= std::exp2(L.ev);
+    const float stops = std::log2(gain), middle = std::log2(L.target);
+
+    // Guided filter with the picture as its own guide.
+    Plane a(n), b(n);
+    {
+        Plane square(n), avg = mean;
+        for (size_t i = 0; i < n; i++) square[i] = mean[i] * mean[i];
+        const int radius = std::max(2, w / 14);
+        boxBlur(avg, w, h, radius); boxBlur(square, w, h, radius);
+        for (size_t i = 0; i < n; i++) {
+            const float var = std::max(0.f, square[i] - avg[i] * avg[i]);
+            a[i] = var / (var + .8f); b[i] = avg[i] * (1 - a[i]);
+        }
+        boxBlur(a, w, h, radius); boxBlur(b, w, h, radius);
+    }
+    auto factor = [&](float base, float y) {
+        const float lift = std::min(1.1f, std::max(-.8f, -L.localTone * (base + stops - middle)));
+        const float v = y * gain * std::exp2(lift);
+        return shoulder(v) / y;
+    };
+
+    // Black point: just under the darkest half percent of the picture, within reason.
+    Plane dark(n);
+    for (size_t i = 0; i < n; i++) {
+        const size_t at = (i / w * STEP + STEP / 2) * W + i % w * STEP + STEP / 2;
+        dark[i] = light(at) * factor(a[i] * mean[i] + b[i], light(at));
+    }
+    std::nth_element(dark.begin(), dark.begin() + n / 200, dark.end());
+    const float black = L.exposure > 0 ? .0025f : std::min(L.maxBlack, .0015f + .9f * dark[n / 200]);
+
+    parallelRows(H, [&](int y0, int y1) {
+        for (int y = y0; y < y1; y++) {
+            const float fy = std::min(h - 1.001f, std::max(0.f, (y + .5f) / STEP - .5f));
+            const int iy = int(fy); const float ay = fy - iy;
+            for (int x = 0; x < W; x++) {
+                const float fx = std::min(w - 1.001f, std::max(0.f, (x + .5f) / STEP - .5f));
+                const int ix = int(fx); const float ax = fx - ix;
+                auto up = [&](const Plane& q) {
+                    const float* t = &q[size_t(iy) * w + ix]; const float* u = t + w;
+                    return (t[0] * (1 - ax) + t[1] * ax) * (1 - ay) + (u[0] * (1 - ax) + u[1] * ax) * ay;
+                };
+                const size_t i = size_t(y) * W + x;
+                const float v = light(i);
+                const float f = factor(up(a) * std::log2(v + 1e-4f) + up(b), v);
+                for (int c = 0; c < 3; c++) img[c][i] *= f;
+            }
+        }
+    });
+    return black;
 }
 
 }  // namespace
@@ -170,8 +317,18 @@ void render(const Raw& raw, const Look& L, uint8_t* out) {
 
     // --- Phone RAW to clean linear light ---
     Plane src[3];
-    { Plane m = normalise(raw); demosaic(m, raw.width, raw.height, raw.cfa, src); }
-    const float gain = (L.exposure > 0 ? L.exposure : autoExposure(src, M)) * std::exp2(L.ev);
+    float quiet;
+    {
+        Plane m = normalise(raw);
+        // Noise the finished picture would show in its middle greys, before any smoothing.
+        double mean = 0; size_t n = 0;
+        for (size_t i = 0; i < m.size(); i += 97, n++) mean += std::log2(std::max(0.f, m[i]) + 1e-4f);
+        const float level = float(std::exp2(mean / n)), boost = L.target / level;
+        const float seen = std::sqrt(raw.noiseS * level + raw.noiseO) * boost;
+        quiet = clamp01((seen - .006f) / .014f);
+        if (quiet > 0) quieten(m, raw.width, raw.height, raw, quiet);
+        demosaic(m, raw.width, raw.height, raw.cfa, src);
+    }
 
     // --- FZ55 lens ---
     Plane img[3];
@@ -194,11 +351,17 @@ void render(const Raw& raw, const Look& L, uint8_t* out) {
         lensBlur(img[c], W, H, L.lensBlurCentre, L.lensBlurCorner);
     }
 
+    float gain;
+    const float black = setBrightness(img, W, H, M, L, gain);
+
     // --- FZ55 sensor: back to a mosaic, with that sensor's noise ---
-    const float isoGain = std::max(1.f, L.iso / 100.f);
+    // Real samples stop at ISO 637. Past that, noise grows slowly instead of by guesswork.
+    const float iso = L.iso <= 640 ? L.iso : 640 * std::pow(L.iso / 640, .25f);
+    const float isoGain = std::max(1.f, iso / 100.f);
     const float S = L.shotNoise100 * isoGain, O = L.readNoise100 * isoGain * isoGain;
     // Phone noise that survives resampling and blur; roughly a tenth of its variance.
-    const float phoneS = raw.noiseS * .1f, phoneO = raw.noiseO * .1f;
+    const float left = .1f * (1 - .9f * quiet);
+    const float phoneS = raw.noiseS * left, phoneO = raw.noiseO * left;
     Plane mosaic(N);
     static const int grbg[4] = {1, 0, 2, 1};
     parallelRows(H, [&](int y0, int y1) {
@@ -208,8 +371,8 @@ void render(const Raw& raw, const Look& L, uint8_t* out) {
                 const int c = grbg[(y & 1) * 2 + (x & 1)];
                 const float wb = raw.wb[c];
                 const float clean = img[c][size_t(y) * W + x];
-                const float sensor = std::min(1.f, clean * gain / wb);  // signal on the sensor itself
-                const float phone = clean / wb;
+                const float sensor = std::min(1.f, clean / wb);  // signal on the sensor itself
+                const float phone = sensor / gain;
                 const float have = (phoneS * phone + phoneO) * gain * gain;
                 const float var = std::max(0.f, S * sensor + O - have);
                 const float v = sensor + std::sqrt(var) * rng.gauss();
@@ -224,7 +387,7 @@ void render(const Raw& raw, const Look& L, uint8_t* out) {
     demosaic(mosaic, W, H, grbg, rgb);
     Plane().swap(mosaic);
     std::vector<float> curve(4097);
-    for (int i = 0; i <= 4096; i++) curve[i] = 255.f * tone(i / 4096.f * (i / 4096.f));
+    for (int i = 0; i <= 4096; i++) curve[i] = 255.f * tone(i / 4096.f * (i / 4096.f), black, L.contrast);
     auto toned = [&](float v) {
         const float f = std::sqrt(clamp01(v)) * 4096.f;
         const int i = std::min(4095, int(f));

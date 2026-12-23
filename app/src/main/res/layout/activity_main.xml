@@ -1,128 +1,200 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#000000"
-    android:fitsSystemWindows="true"
-    android:orientation="vertical">
+    android:background="@color/body"
+    android:fitsSystemWindows="true">
 
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="horizontal">
+        android:layout_height="match_parent"
+        android:orientation="vertical">
 
-        <Button android:id="@+id/flash" style="@style/Option" />
-        <Button android:id="@+id/timer" style="@style/Option" />
-        <Button android:id="@+id/dng" style="@style/Option" />
-        <Button android:id="@+id/mode" style="@style/Option" />
-    </LinearLayout>
-
-    <!-- The preview is always 3:4 upright, like the photo. -->
-    <FrameLayout
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1">
-
-        <com.example.fzlook.PreviewView
-            android:id="@+id/preview"
+        <FrameLayout
             android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:layout_gravity="center"
-            android:contentDescription="Camera preview. Tap to focus, pinch to zoom." />
+            android:layout_height="52dp"
+            android:paddingHorizontal="8dp">
 
-        <View
-            android:id="@+id/focusRing"
-            android:layout_width="80dp"
-            android:layout_height="80dp"
-            android:background="@drawable/focus_ring"
-            android:visibility="invisible" />
+            <ImageButton android:id="@+id/flash" style="@style/IconButton" android:layout_gravity="start" />
+            <ImageButton
+                android:id="@+id/timer"
+                style="@style/IconButton"
+                android:layout_gravity="start"
+                android:layout_marginStart="56dp"
+                android:src="@drawable/ic_timer" />
+            <TextView
+                android:id="@+id/timerBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="96dp"
+                android:layout_marginTop="8dp"
+                android:importantForAccessibility="no"
+                android:textColor="@color/accent"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+            <TextView
+                android:id="@+id/status"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center"
+                android:accessibilityLiveRegion="polite"
+                android:textColor="@color/accent"
+                android:textSize="13sp" />
+            <ImageButton
+                android:id="@+id/options"
+                style="@style/IconButton"
+                android:layout_gravity="end"
+                android:contentDescription="Settings"
+                android:src="@drawable/ic_tune" />
+        </FrameLayout>
 
-        <TextView
-            android:id="@+id/countdown"
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1">
+
+            <!-- Always 3:4 upright, like the photo. -->
+            <com.example.fzlook.FinderFrame
+                android:id="@+id/finder"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:layout_gravity="center"
+                android:background="@drawable/finder"
+                android:clipToOutline="true">
+
+                <TextureView
+                    android:id="@+id/preview"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:contentDescription="Camera preview. Tap to focus, pinch to zoom." />
+
+                <View
+                    android:id="@+id/blink"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:alpha="0"
+                    android:background="#000000" />
+
+                <View
+                    android:id="@+id/focusRing"
+                    android:layout_width="76dp"
+                    android:layout_height="76dp"
+                    android:background="@drawable/focus_ring"
+                    android:visibility="invisible" />
+
+                <TextView
+                    android:id="@+id/info"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="top|center_horizontal"
+                    android:layout_marginTop="12dp"
+                    android:fontFamily="monospace"
+                    android:shadowColor="#CC000000"
+                    android:shadowRadius="6"
+                    android:textColor="#FFFFFF"
+                    android:textSize="13sp" />
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="bottom|center_horizontal"
+                    android:layout_marginBottom="12dp"
+                    android:background="@drawable/chip_zoom"
+                    android:orientation="horizontal">
+
+                    <TextView android:id="@+id/zoom28" style="@style/ZoomChip" android:contentDescription="28 millimetres" android:text="28" />
+                    <TextView android:id="@+id/zoom42" style="@style/ZoomChip" android:contentDescription="42 millimetres" android:text="42" />
+                    <TextView android:id="@+id/zoom56" style="@style/ZoomChip" android:contentDescription="56 millimetres" android:text="56" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/countdown"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:shadowColor="#000000"
+                    android:shadowRadius="16"
+                    android:textColor="#FFFFFF"
+                    android:textSize="120sp"
+                    android:visibility="gone" />
+            </com.example.fzlook.FinderFrame>
+        </FrameLayout>
+
+        <com.example.fzlook.DialView
+            android:id="@+id/dial1"
+            android:layout_width="match_parent"
+            android:layout_height="52dp" />
+
+        <com.example.fzlook.DialView
+            android:id="@+id/dial2"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:visibility="gone" />
+
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="84dp"
+            android:paddingHorizontal="32dp">
+
+            <ImageButton
+                android:id="@+id/lastPhoto"
+                android:layout_width="56dp"
+                android:layout_height="56dp"
+                android:layout_gravity="center_vertical|start"
+                android:background="@drawable/round"
+                android:clipToOutline="true"
+                android:contentDescription="Open your photos"
+                android:scaleType="centerCrop" />
+
+            <com.example.fzlook.ShutterButton
+                android:id="@+id/shutter"
+                android:layout_width="80dp"
+                android:layout_height="80dp"
+                android:layout_gravity="center"
+                android:contentDescription="Take photo" />
+        </FrameLayout>
+
+        <LinearLayout
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_gravity="center"
-            android:shadowColor="#000000"
-            android:shadowRadius="12"
-            android:textColor="#FFFFFF"
-            android:textSize="96sp"
-            android:visibility="gone" />
-    </FrameLayout>
+            android:layout_gravity="center_horizontal"
+            android:orientation="horizontal">
+
+            <TextView android:id="@+id/modeAuto" style="@style/Tab" android:text="AUTO" />
+            <TextView android:id="@+id/modeManual" style="@style/Tab" android:text="MANUAL" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <View
+        android:id="@+id/scrim"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#99000000"
+        android:contentDescription="Close settings"
+        android:visibility="gone" />
 
     <LinearLayout
+        android:id="@+id/sheet"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="horizontal"
-        android:paddingHorizontal="16dp"
-        android:paddingTop="4dp">
-
-        <TextView
-            android:id="@+id/info"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:textColor="#DDDDDD"
-            android:textSize="13sp" />
-
-        <TextView
-            android:id="@+id/queue"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:textColor="#FFC83C"
-            android:textSize="13sp" />
-    </LinearLayout>
-
-    <LinearLayout style="@style/SliderRow">
-
-        <TextView android:id="@+id/label1" style="@style/SliderLabel" />
-        <SeekBar android:id="@+id/slider1" style="@style/Slider" />
-    </LinearLayout>
-
-    <LinearLayout
-        android:id="@+id/manualRow"
-        style="@style/SliderRow"
+        android:layout_gravity="bottom"
+        android:background="@drawable/sheet"
+        android:clickable="true"
+        android:orientation="vertical"
+        android:paddingHorizontal="24dp"
+        android:paddingVertical="16dp"
         android:visibility="gone">
 
-        <TextView android:id="@+id/label2" style="@style/SliderLabel" />
-        <SeekBar
-            android:id="@+id/slider2"
-            style="@style/Slider"
-            android:contentDescription="Shutter speed" />
+        <androidx.appcompat.widget.SwitchCompat android:id="@+id/optGrid" style="@style/Setting" android:text="Grid lines" />
+        <androidx.appcompat.widget.SwitchCompat android:id="@+id/optStamp" style="@style/Setting" android:text="Orange date stamp" />
+        <androidx.appcompat.widget.SwitchCompat android:id="@+id/optSound" style="@style/Setting" android:text="Shutter sound" />
+        <androidx.appcompat.widget.SwitchCompat android:id="@+id/optDng" style="@style/Setting" android:text="Also save RAW (24 MB each)" />
+        <androidx.appcompat.widget.SwitchCompat android:id="@+id/optCompare" style="@style/Setting" android:text="Also save a one-frame version, to compare" />
+        <TextView
+            android:id="@+id/optCheck"
+            style="@style/Setting"
+            android:background="?attr/selectableItemBackground"
+            android:gravity="center_vertical"
+            android:text="Check phone cameras" />
     </LinearLayout>
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:gravity="center"
-        android:orientation="horizontal">
-
-        <Button android:id="@+id/zoom28" style="@style/Zoom" android:text="28mm" />
-        <Button android:id="@+id/zoom50" style="@style/Zoom" android:text="50mm" />
-        <Button android:id="@+id/zoom140" style="@style/Zoom" android:text="140mm" />
-    </LinearLayout>
-
-    <FrameLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:paddingHorizontal="24dp"
-        android:paddingBottom="20dp"
-        android:paddingTop="4dp">
-
-        <ImageButton
-            android:id="@+id/lastPhoto"
-            android:layout_width="60dp"
-            android:layout_height="60dp"
-            android:layout_gravity="center_vertical|start"
-            android:background="#222222"
-            android:contentDescription="Open the last photo"
-            android:scaleType="centerCrop" />
-
-        <ImageButton
-            android:id="@+id/shutter"
-            android:layout_width="76dp"
-            android:layout_height="76dp"
-            android:layout_gravity="center"
-            android:background="@drawable/shutter"
-            android:contentDescription="Take photo" />
-    </FrameLayout>
-</LinearLayout>
+</FrameLayout>

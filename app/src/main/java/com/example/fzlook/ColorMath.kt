@@ -1,6 +1,7 @@
 package com.example.fzlook
 
 import kotlin.math.ln
+import kotlin.math.roundToInt
 
 /** Colour and exposure maths with no Android types. Mirrors tools/render.py. */
 object ColorMath {
@@ -38,6 +39,23 @@ object ColorMath {
             for (c in 0..2) out[r * 3 + c] /= sum // white stays white
         }
         return FloatArray(9) { out[it].toFloat() }
+    }
+
+    data class Burst(val iso: Int, val exposureNs: Long, val frames: Int)
+
+    /**
+     * Settings for each frame of a burst, given what the phone metered for a single photo.
+     * One stop darker, by ISO where possible, so bright areas survive; the engine brightens
+     * the merged result again. Slow shutters are shortened, because several short frames
+     * collect as much light with less blur.
+     */
+    fun planBurst(iso: Int, exposureNs: Long, minIso: Int, maxIso: Int, minNs: Long): Burst {
+        val light = iso.toDouble() * exposureNs / 2
+        var time = minOf(exposureNs, 1_000_000_000L / 30)
+        if (light / time > maxIso) time = minOf((light / maxIso).toLong(), 1_000_000_000L / 12)
+        if (light / time < minIso) time = maxOf((light / minIso).toLong(), minNs)
+        val each = (light / time).roundToInt().coerceIn(minIso, maxIso)
+        return Burst(each, time, if (each <= 100) 4 else if (each <= 400) 6 else 8)
     }
 
     /** ISO an FZ55 would have used. It holds 1/34 s and raises ISO; flash keeps ISO low. */

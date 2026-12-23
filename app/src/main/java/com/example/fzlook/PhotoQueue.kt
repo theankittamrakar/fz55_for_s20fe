@@ -3,8 +3,13 @@ package com.example.fzlook
 import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BlurMaskFilter
+import android.graphics.Canvas
 import android.graphics.ImageFormat
+import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.Typeface
 import android.graphics.YuvImage
 import android.net.Uri
 import android.os.Handler
@@ -83,9 +88,53 @@ class PhotoQueue private constructor(context: Context) {
         }
     }
 
+    /** Burns in an orange date like a compact camera, upright in the finished photo. */
+    private fun stampDate(yuv: ByteArray, shot: Shot) {
+        val text = SimpleDateFormat("yyyy.MM.dd", Locale.US).format(Date(shot.takenAt))
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = 120f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            color = android.graphics.Color.WHITE
+            maskFilter = BlurMaskFilter(3f, BlurMaskFilter.Blur.NORMAL)
+        }
+        val w = paint.measureText(text).toInt() + 20
+        val h = 150
+        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        Canvas(bitmap).drawText(text, 10f, 115f, paint)
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        bitmap.recycle()
+        val sideways = shot.exifOrientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+            shot.exifOrientation == ExifInterface.ORIENTATION_ROTATE_270
+        val uprightW = if (sideways) Engine.HEIGHT else Engine.WIDTH
+        val uprightH = if (sideways) Engine.WIDTH else Engine.HEIGHT
+        for (ty in 0 until h) for (tx in 0 until w) {
+            val alpha = (pixels[ty * w + tx] ushr 24) * .92f / 255
+            if (alpha < .01f) continue
+            val x = uprightW - w - 170 + tx
+            val y = uprightH - h - 130 + ty
+            // Upright position to stored position: the viewer applies the EXIF turn.
+            val (sx, sy) = when (shot.exifOrientation) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> y to Engine.HEIGHT - 1 - x
+                ExifInterface.ORIENTATION_ROTATE_180 -> Engine.WIDTH - 1 - x to Engine.HEIGHT - 1 - y
+                ExifInterface.ORIENTATION_ROTATE_270 -> Engine.WIDTH - 1 - y to x
+                else -> x to y
+            }
+            val at = (sy * Engine.WIDTH + sx) * 2
+            fun blend(i: Int, target: Int) {
+                val old = yuv[i].toInt() and 255
+                yuv[i] = (old + (target - old) * alpha).toInt().toByte()
+            }
+            blend(at, 168) // orange: Y 168, Cb 52, Cr 190
+            val pair = at and 3.inv()
+            if (sx and 1 == 0) blend(pair + 1, 52) else blend(pair + 3, 190)
+        }
+    }
+
     private fun develop(shot: Shot): Uri {
         val yuv = ByteArray(Engine.WIDTH * Engine.HEIGHT * 2)
         Engine.render(shot.raw, shot.width, shot.height, shot.cfa, shot.params, yuv)
+        if (shot.dateStamp) stampDate(yuv, shot)
         scratch.outputStream().buffered().use {
             val image = YuvImage(yuv, ImageFormat.YUY2, Engine.WIDTH, Engine.HEIGHT, null)
             check(image.compressToJpeg(Rect(0, 0, Engine.WIDTH, Engine.HEIGHT), QUALITY, it)) { "JPEG failed" }

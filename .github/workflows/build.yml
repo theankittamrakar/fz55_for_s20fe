@@ -25,6 +25,17 @@ jobs:
           fi
       - name: Test and build debug APK
         run: gradle testDebugUnitTest assembleDebug --no-daemon
+      - name: Test the burst merger
+        run: |
+          g++ -std=c++17 -O2 -pthread tests/test_merge.cpp app/src/main/cpp/merge.cpp -o "$RUNNER_TEMP/test_merge"
+          "$RUNNER_TEMP/test_merge"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screens
+          path: |
+            app/build/screens
+            app/build/reports/tests
       - uses: actions/upload-artifact@v4
         with:
           name: fzlook-debug-apk

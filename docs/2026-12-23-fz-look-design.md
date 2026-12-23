@@ -98,6 +98,14 @@ Capture queue, auto and manual ISO/shutter, zoom, flash, timer, tap to focus, DN
 **Estimates, not measurements:** tone curve, saturation, auto brightness target, manual brightness (`MANUAL_GAIN`), flash ISO cap of 400.
 The live preview uses Android's RuntimeShader instead of OpenGL, and Android's own JPEG encoder writes 4:2:2, so libjpeg-turbo is not needed.
 
+## Version 3: burst merging and new interface
+- **Merge** (`merge.cpp`): coarse-to-fine tile alignment to the sharpest of the first four frames, then a per-pixel average that only trusts a frame where the known sensor noise explains the difference. Written from the HDR+ paper (Hasinoff et al. 2016); no code copied. Shifts are whole pixels, so no extra zoom detail yet.
+- **Exposure**: burst frames are one stop darker, by ISO where possible, and no slower than 1/30 s unless ISO runs out.
+- **Brightness**: centre-weighted average, soft highlight shoulder, mild local lift, black point taken from the picture.
+- **Noise**: real FZ55 samples stop at ISO 637, so noise barely grows above ISO 640. Specks are deliberately at the light end of what was measured.
+- **Tested on** eight handheld bursts from Google's HDR+ dataset (CC BY-SA, not stored here) and two DNGs from the phone.
+- **Still estimates**: contrast 0.5, brightness target 0.18, saturation, manual brightness. No daylight RAW from the phone yet.
+
 ## Order of work
 1. **Proof:** FZ Check build: capability report plus test DNGs from each lens.
 2. **Look engine** on this computer, tuned against samples. You judge side-by-sides before any app work.

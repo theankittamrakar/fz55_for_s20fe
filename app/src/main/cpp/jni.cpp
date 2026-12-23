@@ -1,8 +1,10 @@
 #include <jni.h>
 
 #include <exception>
+#include <vector>
 
 #include "fzengine.h"
+#include "merge.h"
 
 // params: black, white, wb[3], matrix[9], noiseS, noiseO, iso, exposure, ev, zoom, seed
 extern "C" JNIEXPORT void JNICALL
@@ -47,4 +49,39 @@ Java_com_example_fzlook_Engine_render(JNIEnv* env, jobject, jobject rawBuffer, j
     }
     env->ReleaseByteArrayElements(out, dst, error ? JNI_ABORT : 0);
     if (error) fail(error);
+}
+
+// Merges frames into out (width * height samples). Returns {reference index, frames that agreed}.
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_example_fzlook_Engine_merge(JNIEnv* env, jobject, jobjectArray frames, jint width, jint height, jint stride,
+                                     jfloat black, jfloat white, jfloat noiseS, jfloat noiseO, jobject out) {
+    auto fail = [&](const char* why) -> jfloatArray {
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), why);
+        return nullptr;
+    };
+    fz::Burst b;
+    b.width = width; b.height = height; b.stride = stride;
+    b.black = black; b.white = white; b.noiseS = noiseS; b.noiseO = noiseO;
+    const jsize n = env->GetArrayLength(frames);
+    if (n < 1 || width < 64 || height < 64 || width % 2 || height % 2 || stride < width) return fail("bad burst");
+    for (jsize i = 0; i < n; i++) {
+        jobject frame = env->GetObjectArrayElement(frames, i);
+        const void* data = env->GetDirectBufferAddress(frame);
+        // The last row may come without padding.
+        if (!data || env->GetDirectBufferCapacity(frame) < (jlong(stride) * (height - 1) + width) * 2) return fail("bad frame");
+        b.frames.push_back(static_cast<const uint16_t*>(data));
+        env->DeleteLocalRef(frame);
+    }
+    auto* dst = static_cast<uint16_t*>(env->GetDirectBufferAddress(out));
+    if (!dst || env->GetDirectBufferCapacity(out) < jlong(width) * height * 2) return fail("bad output buffer");
+    float result[2];
+    try {
+        const fz::Merged m = fz::merge(b, dst);
+        result[0] = float(m.reference); result[1] = m.frames;
+    } catch (const std::exception&) {
+        return fail("not enough memory to merge the photos");
+    }
+    jfloatArray array = env->NewFloatArray(2);
+    if (array) env->SetFloatArrayRegion(array, 0, 2, result);
+    return array;
 }

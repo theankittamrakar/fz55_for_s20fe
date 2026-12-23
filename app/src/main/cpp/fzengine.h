@@ -21,16 +21,20 @@ struct Look {
     float fovScale = 26.8f / 28.0f; // crop the phone's 26.8 mm view to 28 mm
     float iso = 100;                // ISO an FZ55 would have needed
     float exposure = 0;             // linear gain; 0 = choose automatically
+    float target = 0.18f;           // average brightness that automatic exposure aims for
+    float localTone = 0.18f;        // how far large dark and bright areas move to the middle
+    float contrast = 0.50f;         // strength of the S curve
+    float maxBlack = 0.04f;         // haze up to this much light is cut to black
     float ev = 0;                   // exposure compensation in stops, on top of either
     float zoom = 1;                 // 1 = 28 mm view
     float lensBlurCentre = 1.25f, lensBlurCorner = 2.6f;  // gaussian sigma, output pixels
     float fringe = 0.0005f;         // red/blue magnification difference
     float falloff = 0.12f;          // light lost in the far corners
-    float shotNoise100 = 1.0e-3f, readNoise100 = 2.5e-7f;  // assumed 1/2.3" sensor at ISO 100
+    float shotNoise100 = 0.7e-3f, readNoise100 = 2.5e-7f;  // assumed 1/2.3" sensor at ISO 100
     float nrStrength = 2.2f;        // how far the smoothing reaches, in noise sigmas
-    float nrLeak = 0.10f;           // share of the original noise left behind
+    float nrLeak = 0.12f;           // share of the original noise left behind
     float nrIsoPower = 0.35f;       // how quickly smoothing strengthens with ISO
-    float speckPartners = 28;       // pixels with fewer similar neighbours stay as specks
+    float speckPartners = 22;       // pixels with fewer similar neighbours stay as specks
     float softness = 1.2f;          // blur before sharpening, 0..1.3
     float sharpen = 0.35f;
     float saturation = 1.12f;
